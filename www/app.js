@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "1.0.0";
+  const APP_VERSION = "1.1.0";
   const isAndroid = typeof window.AndroidBridge !== "undefined";
 
   const state = {
@@ -15,13 +15,14 @@
     activeTab: "control",
     currentSubdir: "",
     filesCache: [],
+    steelCache: [],
     screenStreaming: false,
-    screenTimer: null,
     mouseMode: "view",
     isDragging: false,
     holdingKey: null,
     holdPingTimer: null,
-    toggleStates: { 19: false, 23: false, 27: false, 31: false },
+    fnHeld: false,
+    toggleStates: { 27: false, 31: false },
     statusTimer: null,
     alertsTimer: null
   };
@@ -48,7 +49,7 @@
     el.textContent = msg;
     el.classList.remove("hidden");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 2500);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
   }
 
   function showConfirm(title, body) {
@@ -127,29 +128,14 @@
         body: JSON.stringify({ pin })
       });
       const data = await res.json();
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || "Đăng nhập thất bại");
-      }
+      if (!res.ok || !data.ok) throw new Error(data.error || "Đăng nhập thất bại");
 
       state.serverUrl = rawUrl;
       state.token = data.token;
       localStorage.setItem("cnc_server_url", state.serverUrl);
       localStorage.setItem("cnc_token", state.token);
 
-      if (data.serverInfo) {
-        if (data.serverInfo.tailscaleIp && !state.tailscaleUrl) {
-          state.tailscaleUrl = "http://" + data.serverInfo.tailscaleIp + ":" + data.serverInfo.port;
-          localStorage.setItem("cnc_tailscale_url", state.tailscaleUrl);
-        }
-        if (data.serverInfo.ips && data.serverInfo.ips.length && !state.lanUrl) {
-          const lan = data.serverInfo.ips.find((ip) => !ip.startsWith("100.") && !ip.startsWith("192.168.3."));
-          if (lan) {
-            state.lanUrl = "http://" + lan + ":" + data.serverInfo.port;
-            localStorage.setItem("cnc_lan_url", state.lanUrl);
-          }
-        }
-        renderServerIpInfo(data.serverInfo);
-      }
+      if (data.serverInfo) renderServerIpInfo(data.serverInfo);
 
       syncNativeMonitor();
       enterMainApp();
@@ -179,9 +165,7 @@
 
   function syncNativeMonitor() {
     if (isAndroid && window.AndroidBridge.configureMonitor) {
-      try {
-        window.AndroidBridge.configureMonitor(state.serverUrl, state.token);
-      } catch (_) {}
+      try { window.AndroidBridge.configureMonitor(state.serverUrl, state.token); } catch (_) {}
     }
   }
 
@@ -236,15 +220,8 @@
       $("valFile").textContent = t.currentFile || "--";
       $("valPower").textContent = t.power || 0;
       $("valHeight").textContent = Number(t.setCutHeight || 0).toFixed(1) + "/" + Number(t.actualCutHeight || 0).toFixed(1);
+      $("valProgress").textContent = Number(t.progress || 0).toFixed(0);
       $("valFinish").textContent = t.finishCount || 0;
-      $("valSpeed").textContent = Number(t.speed || 0).toFixed(1);
-
-      $("detProgress").textContent = Number(t.progress || 0).toFixed(1) + "%";
-      $("detProcTime").textContent = Number(t.procTime || 0).toFixed(1) + "s";
-      $("detFreq").textContent = t.freq || 0;
-      $("detDuty").textContent = t.duty || 0;
-      $("detFeed").textContent = (t.feedOverride || 0) + "%";
-      $("detCounts").textContent = (t.planCount || 0) + " / " + (t.finishCount || 0);
 
       $("stateText").textContent = t.stateName || "--";
       $("modeBadge").textContent = t.modeName || "--";
@@ -257,7 +234,6 @@
         t.state === 5 ? "dot-amber" : "dot-green"
       );
 
-      // Alarm banner
       if (t.alarms && t.alarms.length > 0) {
         $("alarmBannerMsg").textContent = t.alarms.map((a) => `[#${a.id}] ${a.vi || a.en}`).join(" • ");
         $("alarmBanner").classList.remove("hidden");
@@ -265,15 +241,12 @@
         $("alarmBanner").classList.add("hidden");
       }
 
-      // Admin warning for Live Screen mouse
       if (data.isAdmin === false) $("adminWarning").classList.remove("hidden");
       else $("adminWarning").classList.add("hidden");
 
-      // Sync toggle button states from server bitmask
       if (data.keysState && data.keysState.length === 32) {
-        [19, 23, 27, 31].forEach((idx) => {
-          state.toggleStates[idx] = data.keysState[idx] === "1";
-        });
+        state.toggleStates[27] = data.keysState[27] === "1";
+        state.toggleStates[31] = data.keysState[31] === "1";
         updateToggleUI();
       }
     } catch (_) {
@@ -283,10 +256,8 @@
   }
 
   function updateToggleUI() {
-    $("btnToggleLow").classList.toggle("active", !!state.toggleStates[23]);
     $("btnToggleHigh").classList.toggle("active", !!state.toggleStates[27]);
     $("btnToggleStep").classList.toggle("active", !!state.toggleStates[31]);
-    $("btnToggleFn").classList.toggle("active", !!state.toggleStates[19]);
   }
 
   async function loadAlerts(initial) {
@@ -352,10 +323,39 @@
     }
   }
 
-  // ==================== WIRELESS KEY CONTROL ====================
-  async function tapKey(idx, confirmKind) {
+  // ==================== WIRELESS KEY CONTROL & FN HOLD ====================
+  function setFnUi(pressed) {
+    state.fnHeld = pressed;
+    const shell = document.querySelector(".pendant-shell");
+    const btnFn = $("btnFnHold");
+    const hint = $("fnHintBar");
+    if (shell) shell.classList.toggle("fn-active", pressed);
+    if (btnFn) btnFn.classList.toggle("holding", pressed);
+    if (hint) {
+      hint.classList.toggle("unlocked", pressed);
+      hint.innerHTML = pressed
+        ? "🔓 Đang giữ <strong>Fn</strong> — Bấm ngay nút xanh dương!"
+        : "🔒 Giữ phím <strong>Fn</strong> bằng 1 ngón rồi bấm các nút màu xanh dương";
+    }
+  }
+
+  async function setFnHold(pressed) {
+    if (state.fnHeld === pressed) return;
+    setFnUi(pressed);
+    if (pressed) haptic(20);
+    try {
+      await apiJson("/api/key/fn", { pressed });
+    } catch (_) {}
+  }
+
+  async function tapKey(idx, confirmKind, needFn) {
+    if (needFn && !state.fnHeld) {
+      haptic(40);
+      showToast("🔒 Hãy nhấn giữ phím Fn rồi bấm nút xanh dương này!");
+      return;
+    }
     if (confirmKind === "start" && state.confirmStart) {
-      const ok = await showConfirm("Xác nhận Bắt đầu cắt (Start)", "Bạn chắc chắn đã kiểm tra bàn cắt và an toàn để cho máy CNC chạy?");
+      const ok = await showConfirm("Xác nhận Bắt đầu cắt (Start)", "Bạn chắc chắn bàn cắt đã an toàn để máy chạy?");
       if (!ok) return;
     }
     haptic(30);
@@ -374,8 +374,6 @@
       const res = await apiJson("/api/key/toggle", { keyIndex: idx, pressed: next });
       if (res.ok) {
         state.toggleStates[idx] = next;
-        if (next && idx === 23) state.toggleStates[27] = false;
-        if (next && idx === 27) state.toggleStates[23] = false;
         updateToggleUI();
       }
     } catch (e) {
@@ -392,9 +390,7 @@
     try {
       await apiJson("/api/key/hold", { keyIndex: idx, pressed: true });
       state.holdPingTimer = setInterval(() => {
-        if (state.holdingKey !== null) {
-          apiJson("/api/key/ping", {}).catch(() => {});
-        }
+        if (state.holdingKey !== null) apiJson("/api/key/ping", {}).catch(() => {});
       }, 250);
     } catch (_) {
       stopHold();
@@ -406,7 +402,7 @@
       clearInterval(state.holdPingTimer);
       state.holdPingTimer = null;
     }
-    document.querySelectorAll(".holding").forEach((el) => el.classList.remove("holding"));
+    document.querySelectorAll("[data-hold].holding").forEach((el) => el.classList.remove("holding"));
     if (state.holdingKey === null) return;
     const prev = state.holdingKey;
     state.holdingKey = null;
@@ -417,6 +413,7 @@
 
   async function releaseAllKeys() {
     await stopHold();
+    setFnUi(false);
     haptic(50);
     try {
       await apiJson("/api/key/release-all", {});
@@ -424,50 +421,56 @@
     } catch (_) {}
   }
 
-  // ==================== LIVE SCREEN & REMOTE MOUSE ====================
+  // ==================== LIVE SCREEN 60FPS MJPEG (2DCutAhead2.0 ONLY) ====================
+  function buildMjpegUrl() {
+    const parts = ($("selScreenQuality").value || "55|0.85").split("|");
+    const q = parts[0];
+    const scale = parts[1];
+    const fps = $("selScreenFps").value || "30";
+    const base = state.serverUrl.replace(/\/+$/, "");
+    return `${base}/api/screen/mjpeg?q=${q}&scale=${scale}&fps=${fps}&window=1&token=${encodeURIComponent(state.token)}&t=${Date.now()}`;
+  }
+
   function startScreenStream() {
-    if (state.screenStreaming) return;
     state.screenStreaming = true;
     $("btnScreenToggle").textContent = "⏹ Dừng xem";
     $("btnScreenToggle").className = "btn btn-danger btn-sm";
     $("screenPlaceholder").classList.add("hidden");
-    $("screenImg").style.display = "block";
-    fetchNextFrame();
+    const img = $("screenImg");
+    img.style.display = "block";
+    img.src = buildMjpegUrl();
   }
 
   function stopScreenStream() {
     state.screenStreaming = false;
-    if (state.screenTimer) clearTimeout(state.screenTimer);
-    state.screenTimer = null;
+    const img = $("screenImg");
+    if (img) {
+      img.src = "";
+      img.style.display = "none";
+    }
+    if ($("screenPlaceholder")) $("screenPlaceholder").classList.remove("hidden");
     if ($("btnScreenToggle")) {
-      $("btnScreenToggle").textContent = "▶ Bật xem màn hình";
+      $("btnScreenToggle").textContent = "▶ Bật màn hình";
       $("btnScreenToggle").className = "btn btn-primary btn-sm";
+    }
+    exitScreenFullscreen();
+  }
+
+  function restartScreenIfRunning() {
+    if (state.screenStreaming) {
+      $("screenImg").src = buildMjpegUrl();
     }
   }
 
-  let _lastBlobUrl = null;
-  async function fetchNextFrame() {
-    if (!state.screenStreaming || state.activeTab !== "screen") return;
-    const startMs = Date.now();
-    const parts = ($("selScreenQuality").value || "55|0.75").split("|");
-    const q = parts[0];
-    const scale = parts[1];
-    const fps = Math.max(1, Number($("selScreenFps").value || "4"));
+  function enterScreenFullscreen() {
+    $("screenStage").classList.add("fullscreen");
+    $("btnExitFullscreen").classList.remove("hidden");
+    if (!state.screenStreaming) startScreenStream();
+  }
 
-    try {
-      const res = await apiFetch(`/api/screen.jpg?q=${q}&scale=${scale}&t=${startMs}`);
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      $("screenImg").src = url;
-      if (_lastBlobUrl) URL.revokeObjectURL(_lastBlobUrl);
-      _lastBlobUrl = url;
-    } catch (_) {}
-
-    if (state.screenStreaming && state.activeTab === "screen") {
-      const elapsed = Date.now() - startMs;
-      const delay = Math.max(80, Math.round(1000 / fps) - elapsed);
-      state.screenTimer = setTimeout(fetchNextFrame, delay);
-    }
+  function exitScreenFullscreen() {
+    if ($("screenStage")) $("screenStage").classList.remove("fullscreen");
+    if ($("btnExitFullscreen")) $("btnExitFullscreen").classList.add("hidden");
   }
 
   function getNormCoords(evt) {
@@ -488,11 +491,11 @@
 
   async function sendMouse(action, nx, ny, delta) {
     try {
-      await apiJson("/api/mouse", { action, nx, ny, delta: delta || 0, window: false });
+      await apiJson("/api/mouse", { action, nx, ny, delta: delta || 0, window: true });
     } catch (_) {}
   }
 
-  // ==================== FILE MANAGER (E:\ban ve) ====================
+  // ==================== FILE MANAGER (E:\ban ve) & STEEL THICKNESS ====================
   async function loadFiles(subdir) {
     if (subdir !== undefined) state.currentSubdir = subdir;
     try {
@@ -552,9 +555,7 @@
         '<div class="file-name">' + (it.isDir ? "📁 " : "📐 ") + escapeHtml(it.name) + '</div>' +
         '<div class="file-meta">' + (it.isDir ? "Thư mục" : formatBytes(it.size)) + " • " + escapeHtml(it.modified) + '</div>';
 
-      if (it.isDir) {
-        info.onclick = () => loadFiles(it.relPath);
-      }
+      if (it.isDir) info.onclick = () => loadFiles(it.relPath);
 
       const actions = document.createElement("div");
       actions.className = "file-actions";
@@ -562,10 +563,10 @@
       if (!it.isDir) {
         const btnCopy = document.createElement("button");
         btnCopy.className = "btn btn-secondary btn-sm";
-        btnCopy.textContent = "📋 Copy đường dẫn";
+        btnCopy.textContent = "📋 Copy";
         btnCopy.onclick = async () => {
           const r = await apiJson("/api/files/copy-path", { path: it.relPath });
-          if (r.ok) showToast("Đã copy đường dẫn vào PC! Qua tab Màn hình bấm Ctrl+O -> Ctrl+V");
+          if (r.ok) showToast("Đã copy đường dẫn vào PC! Qua tab Màn hình bấm Ctrl+O → Ctrl+V");
         };
         actions.appendChild(btnCopy);
       }
@@ -585,6 +586,50 @@
       row.appendChild(info);
       row.appendChild(actions);
       el.appendChild(row);
+    });
+  }
+
+  async function loadSteelFiles() {
+    try {
+      const data = await apiJson("/api/process-files");
+      if (!data.ok) return;
+      $("lblSteelRoot").textContent = data.rootDir || "";
+      state.steelCache = data.items || [];
+      renderSteelList();
+    } catch (e) {
+      showToast("Lỗi tải danh sách độ dày thép: " + e.message);
+    }
+  }
+
+  function renderSteelList() {
+    const el = $("steelList");
+    const term = ($("inpSteelSearch").value || "").trim().toLowerCase();
+    const items = state.steelCache.filter((it) => !term || it.name.toLowerCase().includes(term));
+
+    if (!items.length) {
+      el.innerHTML = '<div class="info-note">Không tìm thấy file thông số (.H6PTools) nào.</div>';
+      return;
+    }
+
+    el.innerHTML = "";
+    items.forEach((it) => {
+      const card = document.createElement("div");
+      card.className = "steel-card";
+      card.innerHTML =
+        '<div class="steel-title">🔥 ' + escapeHtml(it.displayName) + '</div>' +
+        '<div class="steel-meta">' + escapeHtml(it.modified) + '</div>';
+      const btn = document.createElement("button");
+      btn.className = "btn btn-primary btn-sm btn-block";
+      btn.textContent = "📋 Chọn thép (Copy)";
+      btn.onclick = async () => {
+        haptic(25);
+        const r = await apiJson("/api/process-files/copy-path", { name: it.name });
+        if (r.ok) {
+          showToast("Đã copy thông số: " + it.displayName + " → Vào Layer → Import → Ctrl+V!");
+        }
+      };
+      card.appendChild(btn);
+      el.appendChild(card);
     });
   }
 
@@ -625,10 +670,11 @@
       if (sRes.ok && sRes.settings) {
         const s = sRes.settings;
         $("cfgUploadDir").value = s.uploadDir || "E:\\ban ve";
+        $("cfgProcessDir").value = s.processDir || "D:\\SAT OXY\\SAT OXY\\SAT OXY\\THONG SO CAT 12 KW RAYTOOL\\OXY";
         $("cfgTgEnabled").checked = !!s.telegramEnabled;
         $("cfgTgToken").value = s.telegramBotToken || "";
         $("cfgTgChatId").value = s.telegramChatId || "";
-        $("cfgGithubRepo").value = s.githubRepo || localStorage.getItem("cnc_github_repo") || "";
+        $("cfgGithubRepo").value = s.githubRepo || localStorage.getItem("cnc_github_repo") || "nhtu1997/remote-2dcutahead";
       }
       if (iRes) renderServerIpInfo(iRes);
     } catch (_) {}
@@ -637,7 +683,7 @@
   function renderServerIpInfo(info) {
     const ips = (info.ips || []).map((ip) => `http://${ip}:${info.port}`).join(" | ");
     $("serverIpInfo").innerHTML =
-      `Server v${escapeHtml(info.version || "1.0.0")} • Quyền Admin: <strong>${info.isAdmin ? "Có" : "Không"}</strong><br>` +
+      `Server v${escapeHtml(info.version || "1.1.0")} • Quyền Admin: <strong>${info.isAdmin ? "Có" : "Không"}</strong><br>` +
       `IP máy CNC: <code>${escapeHtml(ips || "--")}</code>` +
       (info.tailscaleIp ? `<br>Tailscale 4G: <code>http://${escapeHtml(info.tailscaleIp)}:${info.port}</code>` : "<br>Tailscale: chưa kết nối");
   }
@@ -652,6 +698,7 @@
 
     const payload = {
       uploadDir: $("cfgUploadDir").value.trim(),
+      processDir: $("cfgProcessDir").value.trim(),
       telegramEnabled: $("cfgTgEnabled").checked,
       telegramBotToken: $("cfgTgToken").value.trim(),
       telegramChatId: $("cfgTgChatId").value.trim(),
@@ -686,13 +733,9 @@
   }
 
   async function checkGithubUpdate() {
-    const repo = $("cfgGithubRepo").value.trim() || localStorage.getItem("cnc_github_repo") || "";
+    const repo = $("cfgGithubRepo").value.trim() || localStorage.getItem("cnc_github_repo") || "nhtu1997/remote-2dcutahead";
     const box = $("updateBox");
     box.classList.remove("hidden");
-    if (!repo || !repo.includes("/")) {
-      box.innerHTML = '⚠️ Vui lòng nhập tên kho GitHub (dạng <code>username/ten-repo</code>) và bấm Lưu cài đặt trước.';
-      return;
-    }
     localStorage.setItem("cnc_github_repo", repo);
     box.innerHTML = "⏳ Đang kiểm tra bản mới trên GitHub...";
 
@@ -714,7 +757,7 @@
       const isNewer = compareVersions(latestTag, currentVer) > 0;
       box.innerHTML =
         `<div>Phiên bản mới nhất: <strong>v${escapeHtml(latestTag)}</strong> (Hiện tại: v${escapeHtml(currentVer)})</div>` +
-        `<div class="info-note">${escapeHtml(rel.name || "")} ${escapeHtml((rel.body || "").slice(0, 180))}</div>` +
+        `<div class="info-note">${escapeHtml(rel.name || "")} ${escapeHtml((rel.body || "").slice(0, 220))}</div>` +
         `<div class="btn-row"><button id="btnDoApkUpdate" class="btn btn-primary btn-sm">${isNewer ? "⬇ Tải & Cập nhật ngay" : "⬇ Tải lại bản này"}</button></div>` +
         `<div id="apkDownloadProg" class="info-note"></div>`;
 
@@ -731,7 +774,6 @@
     }
   }
 
-  // Native Android download progress callback
   window.onApkDownloadProgress = function (pct, msg) {
     const el = $("apkDownloadProg");
     if (el) el.textContent = msg ? msg : `⏳ Đang tải cập nhật: ${pct}%`;
@@ -762,23 +804,44 @@
     $("btnLogin").onclick = doLogin;
     $("loginPin").addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); });
 
-    // Top bar actions
-    $("btnQuickStop").onclick = () => tapKey(3);
-    $("btnBannerClearAlarm").onclick = () => tapKey(6);
+    $("btnQuickStop").onclick = () => tapKey(3, null, false);
+    $("btnBannerClearAlarm").onclick = () => tapKey(6, null, false);
     $("btnReleaseAll").onclick = releaseAllKeys;
 
-    // One-shot tap buttons
+    // Dedicated Fn HOLD button (multitouch safe!)
+    const btnFn = $("btnFnHold");
+    btnFn.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      try { btnFn.setPointerCapture(e.pointerId); } catch (_) {}
+      setFnHold(true);
+    });
+    const endFnHold = (e) => {
+      e.preventDefault();
+      setFnHold(false);
+    };
+    btnFn.addEventListener("pointerup", endFnHold);
+    btnFn.addEventListener("pointercancel", endFnHold);
+    btnFn.addEventListener("lostpointercapture", endFnHold);
+
+    // One-shot tap buttons (supports pointerdown while holding Fn on multitouch!)
     document.querySelectorAll("[data-tap]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        tapKey(Number(btn.dataset.tap), btn.dataset.confirm);
-      });
+      const idx = Number(btn.dataset.tap);
+      const needFn = btn.dataset.needFn === "1";
+      const confirmKind = btn.dataset.confirm || null;
+      if (needFn) {
+        // Use pointerdown so second finger works immediately while first finger holds Fn!
+        btn.addEventListener("pointerdown", (e) => {
+          e.preventDefault();
+          tapKey(idx, confirmKind, true);
+        });
+      } else {
+        btn.addEventListener("click", () => tapKey(idx, confirmKind, false));
+      }
     });
 
-    // Toggle buttons (Low, High, Step, Fn)
+    // Toggle buttons (Fast=27, Step=31)
     document.querySelectorAll("[data-toggle]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        toggleKey(Number(btn.dataset.toggle));
-      });
+      btn.addEventListener("click", () => toggleKey(Number(btn.dataset.toggle)));
     });
 
     // Hold buttons (Jog X/Y/Z, Forward, Lookback)
@@ -789,16 +852,14 @@
         try { btn.setPointerCapture(e.pointerId); } catch (_) {}
         startHold(idx, btn);
       });
-      const endFn = (e) => {
-        e.preventDefault();
-        stopHold();
-      };
+      const endFn = (e) => { e.preventDefault(); stopHold(); };
       btn.addEventListener("pointerup", endFn);
       btn.addEventListener("pointercancel", endFn);
       btn.addEventListener("lostpointercapture", endFn);
     });
-    window.addEventListener("blur", stopHold);
-    document.addEventListener("visibilitychange", () => { if (document.hidden) stopHold(); });
+
+    window.addEventListener("blur", () => { stopHold(); setFnHold(false); });
+    document.addEventListener("visibilitychange", () => { if (document.hidden) { stopHold(); setFnHold(false); } });
 
     // Bottom Navigation
     document.querySelectorAll(".nav-btn").forEach((btn) => {
@@ -808,7 +869,7 @@
         document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
         document.querySelectorAll(".tab-page").forEach((p) => p.classList.toggle("active", p.id === "tab-" + tab));
 
-        if (tab === "files") loadFiles();
+        if (tab === "files") { loadFiles(); loadSteelFiles(); }
         if (tab === "alerts") {
           state.unreadAlerts = 0;
           updateAlertBadge();
@@ -819,11 +880,26 @@
       });
     });
 
+    // Subtabs inside Files/Steel
+    document.querySelectorAll("[data-subtab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sub = btn.dataset.subtab;
+        document.querySelectorAll("[data-subtab]").forEach((b) => b.classList.toggle("active", b === btn));
+        $("subtab-drawings").classList.toggle("hidden", sub !== "drawings");
+        $("subtab-steel").classList.toggle("hidden", sub !== "steel");
+        if (sub === "steel") loadSteelFiles();
+      });
+    });
+
     // Live Screen
     $("btnScreenToggle").onclick = () => {
       if (state.screenStreaming) stopScreenStream();
       else startScreenStream();
     };
+    $("selScreenQuality").addEventListener("change", restartScreenIfRunning);
+    $("selScreenFps").addEventListener("change", restartScreenIfRunning);
+    $("btnScreenFullscreen").onclick = enterScreenFullscreen;
+    $("btnExitFullscreen").onclick = exitScreenFullscreen;
     $("btnFocus2D").onclick = async () => {
       await apiJson("/api/window/focus", {});
       showToast("Đã đưa 2DCutAhead2.0 lên trước");
@@ -881,11 +957,13 @@
       showToast("Đã gửi nội dung");
     };
 
-    // Files
+    // Files & Steel
     $("btnRefreshFiles").onclick = () => loadFiles();
+    $("btnRefreshSteel").onclick = () => loadSteelFiles();
     $("btnPickUpload").onclick = () => $("fileInput").click();
     $("fileInput").addEventListener("change", (e) => uploadSelectedFiles(e.target.files));
     $("inpFileSearch").addEventListener("input", renderFileList);
+    $("inpSteelSearch").addEventListener("input", renderSteelList);
     $("btnNewFolder").onclick = async () => {
       const name = prompt("Nhập tên thư mục mới:");
       if (!name || !name.trim()) return;
@@ -924,13 +1002,11 @@
     showToast("Đã chuyển sang " + state.serverUrl + " — hãy bấm Đăng nhập");
   }
 
-  // ==================== BOOT ====================
   initEvents();
   $("loginServerUrl").value = state.serverUrl;
   renderQuickServerButtons();
 
   if (state.token && state.serverUrl) {
-    // Verify saved session silently
     apiJson("/api/status").then(() => {
       syncNativeMonitor();
       enterMainApp();

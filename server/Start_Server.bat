@@ -10,6 +10,15 @@ if %errorlevel% neq 0 (
     exit /b
 )
 
+:: Tat phien ban cu neu dang chay de cap nhat
+taskkill /F /IM CncRemoteServer.exe >nul 2>&1
+timeout /t 1 /nobreak >nul
+
+:: Neu co ban bien dich moi (CncRemoteServer.new.exe) thi tu dong thay the
+if exist "%~dp0CncRemoteServer.new.exe" (
+    move /Y "%~dp0CncRemoteServer.new.exe" "%~dp0CncRemoteServer.exe" >nul
+)
+
 :: Mo cong tuong lua Windows cho 8899 (chi chay 1 lan neu chua co)
 netsh advfirewall firewall show rule name="2DCutAhead Remote Server 8899" >nul 2>&1
 if %errorlevel% neq 0 (

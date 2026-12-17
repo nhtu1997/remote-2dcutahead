@@ -28,6 +28,7 @@ namespace CncRemoteServer
         public string modbusHost = "127.0.0.1";
         public int modbusPort = 502;
         public string uploadDir = @"E:\ban ve";
+        public string processDir = @"D:\SAT OXY\SAT OXY\SAT OXY\THONG SO CAT 12 KW RAYTOOL\OXY";
         public string aheadLogPath = @"C:\RaytoolSoftware\2DCutAhead2.0\Logs\AheadLog.txt";
         public string linuxWarningPath = @"C:\RaytoolSoftware\2DCutAhead2.0\System\LinuxWarning.xml";
         public string telegramBotToken = "";
@@ -35,8 +36,8 @@ namespace CncRemoteServer
         public bool telegramEnabled = false;
         public string githubRepo = "";
         public int screenQuality = 55;
-        public double screenScale = 0.75;
-        public int screenFps = 4;
+        public double screenScale = 0.85;
+        public int screenFps = 30;
     }
 
     public class AlarmEntry
@@ -126,7 +127,7 @@ namespace CncRemoteServer
 
     class Program
     {
-        public const string SERVER_VERSION = "1.0.0";
+        public const string SERVER_VERSION = "1.1.0";
 
         static string BaseDir;
         static string WwwDir;
@@ -163,6 +164,7 @@ namespace CncRemoteServer
         static readonly object KeyLock = new object();
         static readonly HashSet<int> HoldKeyIndices = new HashSet<int> { 9, 10, 21, 22, 24, 26, 29, 30 };
         static DateTime _lastHoldPingUtc = DateTime.MinValue;
+        static DateTime _lastFnPressUtc = DateTime.MinValue;
         static DateTime _lastClientActivityUtc = DateTime.UtcNow;
         static bool _wirelessOnline = false;
 
@@ -808,6 +810,12 @@ namespace CncRemoteServer
                         Console.WriteLine("[WATCHDOG] Hold keepalive timeout (>750ms) -> auto released Jog keys!");
                         SendCurrentKeysToWireless();
                     }
+                    if (KeyState[19] && (DateTime.UtcNow - _lastFnPressUtc).TotalMilliseconds > 15000)
+                    {
+                        KeyState[19] = false;
+                        Console.WriteLine("[WATCHDOG] Fn hold timeout (>15s) -> auto released Fn!");
+                        SendCurrentKeysToWireless();
+                    }
                 }
             }
         }
@@ -905,6 +913,108 @@ namespace CncRemoteServer
                 {
                     if (resized != null) resized.Dispose();
                 }
+            }
+        }
+
+        static void StreamScreenMjpeg(HttpListenerResponse res, int quality, double scale, int fps, bool targetWindow)
+        {
+            if (quality < 15) quality = 15;
+            if (quality > 90) quality = 90;
+            if (scale < 0.3) scale = 0.3;
+            if (scale > 1.0) scale = 1.0;
+            if (fps < 1) fps = 1;
+            if (fps > 60) fps = 60;
+
+            int frameIntervalMs = Math.Max(15, 1000 / fps);
+            string boundary = "mjpegframe";
+            res.ContentType = "multipart/x-mixed-replace; boundary=--" + boundary;
+            res.Headers["Cache-Control"] = "no-store, no-cache, must-revalidate";
+            res.Headers["Pragma"] = "no-cache";
+            res.SendChunked = true;
+
+            EncoderParameters ep = null;
+            if (_jpegCodec != null)
+            {
+                ep = new EncoderParameters(1);
+                ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+            }
+
+            Bitmap capBmp = null;
+            Bitmap scaleBmp = null;
+            int capW = 0, capH = 0, outW = 0, outH = 0;
+            Stopwatch sw = new Stopwatch();
+
+            try
+            {
+                using (MemoryStream ms = new MemoryStream(128 * 1024))
+                {
+                    while (true)
+                    {
+                        sw.Restart();
+                        Rectangle rect = GetCaptureRect(targetWindow);
+                        if (rect.Width < 50 || rect.Height < 50) rect = Screen.PrimaryScreen.Bounds;
+
+                        if (capBmp == null || capW != rect.Width || capH != rect.Height)
+                        {
+                            if (capBmp != null) capBmp.Dispose();
+                            capW = rect.Width;
+                            capH = rect.Height;
+                            capBmp = new Bitmap(capW, capH, PixelFormat.Format24bppRgb);
+                        }
+
+                        using (Graphics g = Graphics.FromImage(capBmp))
+                        {
+                            g.CopyFromScreen(rect.Left, rect.Top, 0, 0, rect.Size, CopyPixelOperation.SourceCopy);
+                        }
+
+                        Bitmap toSave = capBmp;
+                        if (scale < 0.99)
+                        {
+                            int nw = Math.Max(240, (int)(capW * scale));
+                            int nh = Math.Max(140, (int)(capH * scale));
+                            if (scaleBmp == null || outW != nw || outH != nh)
+                            {
+                                if (scaleBmp != null) scaleBmp.Dispose();
+                                outW = nw; outH = nh;
+                                scaleBmp = new Bitmap(outW, outH, PixelFormat.Format24bppRgb);
+                            }
+                            using (Graphics g2 = Graphics.FromImage(scaleBmp))
+                            {
+                                g2.InterpolationMode = InterpolationMode.Low;
+                                g2.CompositingQuality = CompositingQuality.HighSpeed;
+                                g2.DrawImage(capBmp, 0, 0, outW, outH);
+                            }
+                            toSave = scaleBmp;
+                        }
+
+                        ms.SetLength(0);
+                        if (_jpegCodec != null && ep != null) toSave.Save(ms, _jpegCodec, ep);
+                        else toSave.Save(ms, ImageFormat.Jpeg);
+
+                        byte[] header = Encoding.ASCII.GetBytes(
+                            "--" + boundary + "\r\nContent-Type: image/jpeg\r\nContent-Length: " + ms.Length + "\r\n\r\n");
+                        byte[] tail = Encoding.ASCII.GetBytes("\r\n");
+
+                        res.OutputStream.Write(header, 0, header.Length);
+                        res.OutputStream.Write(ms.GetBuffer(), 0, (int)ms.Length);
+                        res.OutputStream.Write(tail, 0, tail.Length);
+                        res.OutputStream.Flush();
+
+                        int elapsed = (int)sw.ElapsedMilliseconds;
+                        int sleep = frameIntervalMs - elapsed;
+                        if (sleep > 1) Thread.Sleep(sleep);
+                    }
+                }
+            }
+            catch
+            {
+                // Client disconnected
+            }
+            finally
+            {
+                if (capBmp != null) capBmp.Dispose();
+                if (scaleBmp != null) scaleBmp.Dispose();
+                try { res.Close(); } catch { }
             }
         }
 
@@ -1175,6 +1285,20 @@ namespace CncRemoteServer
                     return;
                 }
 
+                if (path == "/api/key/fn" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    bool pressed = GetBool(body, "pressed", false);
+                    lock (KeyLock)
+                    {
+                        KeyState[19] = pressed;
+                        if (pressed) _lastFnPressUtc = DateTime.UtcNow;
+                    }
+                    bool sent = SendCurrentKeysToWireless();
+                    WriteJson(res, new Dictionary<string, object> { { "ok", sent }, { "fnPressed", pressed }, { "keysState", BuildKeyStateString() } });
+                    return;
+                }
+
                 if (path == "/api/key/ping" && req.HttpMethod == "POST")
                 {
                     lock (KeyLock) { _lastHoldPingUtc = DateTime.UtcNow; }
@@ -1190,11 +1314,24 @@ namespace CncRemoteServer
                 }
 
                 // ---- Live Screen & Remote Mouse/Keyboard ----
+                if (path == "/api/screen/mjpeg")
+                {
+                    int q = Config.screenQuality;
+                    double sc = Config.screenScale;
+                    int fps = Config.screenFps;
+                    bool win = req.QueryString["window"] != "0";
+                    if (!string.IsNullOrEmpty(req.QueryString["q"])) int.TryParse(req.QueryString["q"], out q);
+                    if (!string.IsNullOrEmpty(req.QueryString["scale"])) double.TryParse(req.QueryString["scale"], System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out sc);
+                    if (!string.IsNullOrEmpty(req.QueryString["fps"])) int.TryParse(req.QueryString["fps"], out fps);
+                    StreamScreenMjpeg(res, q, sc, fps, win);
+                    return;
+                }
+
                 if (path == "/api/screen.jpg")
                 {
                     int q = Config.screenQuality;
                     double sc = Config.screenScale;
-                    bool win = req.QueryString["window"] == "1";
+                    bool win = req.QueryString["window"] != "0";
                     if (!string.IsNullOrEmpty(req.QueryString["q"])) int.TryParse(req.QueryString["q"], out q);
                     if (!string.IsNullOrEmpty(req.QueryString["scale"])) double.TryParse(req.QueryString["scale"], System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out sc);
 
@@ -1214,7 +1351,7 @@ namespace CncRemoteServer
                     double nx = GetDouble(body, "nx", 0.5);
                     double ny = GetDouble(body, "ny", 0.5);
                     int delta = GetInt(body, "delta", 0);
-                    bool win = GetBool(body, "window", false);
+                    bool win = GetBool(body, "window", true);
                     PerformMouseAction(action, nx, ny, delta, win);
                     WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "isAdmin", IsRunningAsAdmin() } });
                     return;
@@ -1361,6 +1498,53 @@ namespace CncRemoteServer
                     return;
                 }
 
+                // ---- Process Parameters / Steel Thickness (D:\SAT OXY\...\OXY) ----
+                if (path == "/api/process-files" && req.HttpMethod == "GET")
+                {
+                    string root = Config.processDir ?? "";
+                    List<object> items = new List<object>();
+                    if (!string.IsNullOrEmpty(root) && Directory.Exists(root))
+                    {
+                        foreach (FileInfo f in new DirectoryInfo(root).GetFiles().OrderBy(x => x.Name))
+                        {
+                            items.Add(new Dictionary<string, object>
+                            {
+                                { "name", f.Name },
+                                { "displayName", Path.GetFileNameWithoutExtension(f.Name) },
+                                { "size", f.Length },
+                                { "modified", f.LastWriteTime.ToString("yyyy-MM-dd HH:mm") },
+                                { "fullPath", f.FullName }
+                            });
+                        }
+                    }
+                    WriteJson(res, new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "rootDir", root },
+                        { "exists", !string.IsNullOrEmpty(root) && Directory.Exists(root) },
+                        { "items", items }
+                    });
+                    return;
+                }
+
+                if (path == "/api/process-files/copy-path" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    string name = SanitizeFileName(GetStr(body, "name", ""));
+                    string root = Path.GetFullPath(Config.processDir ?? "");
+                    string full = Path.GetFullPath(Path.Combine(root, name));
+                    if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
+                    {
+                        res.StatusCode = 404; WriteJson(res, Err("Không tìm thấy file thông số cắt")); return;
+                    }
+                    Thread sta = new Thread(new ThreadStart(delegate { try { Clipboard.SetText(full); } catch { } }));
+                    sta.SetApartmentState(ApartmentState.STA);
+                    sta.Start();
+                    sta.Join(1000);
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "fullPath", full } });
+                    return;
+                }
+
                 // ---- Settings & Telegram ----
                 if (path == "/api/settings" && req.HttpMethod == "GET")
                 {
@@ -1371,6 +1555,7 @@ namespace CncRemoteServer
                             { "port", Config.port },
                             { "dogId", Config.dogId },
                             { "uploadDir", Config.uploadDir },
+                            { "processDir", Config.processDir },
                             { "telegramBotToken", Config.telegramBotToken },
                             { "telegramChatId", Config.telegramChatId },
                             { "telegramEnabled", Config.telegramEnabled },
@@ -1395,6 +1580,7 @@ namespace CncRemoteServer
                             if (np.Length >= 4) Config.pin = np;
                         }
                         if (body.ContainsKey("uploadDir")) Config.uploadDir = GetStr(body, "uploadDir", Config.uploadDir).Trim();
+                        if (body.ContainsKey("processDir")) Config.processDir = GetStr(body, "processDir", Config.processDir).Trim();
                         if (body.ContainsKey("dogId")) Config.dogId = GetStr(body, "dogId", Config.dogId).Trim();
                         if (body.ContainsKey("telegramBotToken")) Config.telegramBotToken = GetStr(body, "telegramBotToken", "").Trim();
                         if (body.ContainsKey("telegramChatId")) Config.telegramChatId = GetStr(body, "telegramChatId", "").Trim();
