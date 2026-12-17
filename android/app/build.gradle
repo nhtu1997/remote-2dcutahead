@@ -1,0 +1,72 @@
+plugins {
+    id 'com.android.application'
+}
+
+def versionPropsFile = rootProject.file('../version.properties')
+def appVersionName = project.findProperty("APP_VERSION_NAME") ?: "1.0.0"
+def appVersionCode = (project.findProperty("APP_VERSION_CODE") ?: "1").toInteger()
+if (versionPropsFile.exists()) {
+    def props = new Properties()
+    versionPropsFile.withInputStream { props.load(it) }
+    if (!project.hasProperty("APP_VERSION_NAME") && props['VERSION_NAME']) {
+        appVersionName = props['VERSION_NAME']
+    }
+    if (!project.hasProperty("APP_VERSION_CODE") && props['VERSION_CODE']) {
+        appVersionCode = props['VERSION_CODE'].toInteger()
+    }
+}
+
+def releaseKeystore = file('cnc-remote.jks')
+
+android {
+    namespace 'com.raytools.cncremote'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.raytools.cncremote"
+        minSdk 24
+        targetSdk 34
+        versionCode appVersionCode
+        versionName appVersionName
+    }
+
+    signingConfigs {
+        if (releaseKeystore.exists()) {
+            release {
+                storeFile releaseKeystore
+                storePassword System.getenv("KEYSTORE_PASS") ?: "cnc2dcutahead"
+                keyAlias System.getenv("KEY_ALIAS") ?: "cncremote"
+                keyPassword System.getenv("KEY_PASS") ?: "cnc2dcutahead"
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig releaseKeystore.exists() ? signingConfigs.release : signingConfigs.debug
+        }
+        debug {
+            signingConfig releaseKeystore.exists() ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+tasks.register('syncWebAssets', Copy) {
+    from rootProject.file('../www')
+    into file('src/main/assets/www')
+}
+
+preBuild.dependsOn(syncWebAssets)
+
+dependencies {
+    implementation platform('org.jetbrains.kotlin:kotlin-bom:1.8.22')
+    implementation 'androidx.appcompat:appcompat:1.6.1'
+    implementation 'androidx.core:core:1.13.1'
+    implementation 'androidx.webkit:webkit:1.11.0'
+}

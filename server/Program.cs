@@ -1,0 +1,1674 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text;
+using System.Threading;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+using System.Xml;
+
+namespace CncRemoteServer
+{
+    public class AppConfig
+    {
+        public int port = 8899;
+        public string pin = "130397";
+        public string dogId = "00193A-993PLU-SE14";
+        public string wirelessUrl = "http://127.0.0.1:7788";
+        public string modbusHost = "127.0.0.1";
+        public int modbusPort = 502;
+        public string uploadDir = @"E:\ban ve";
+        public string aheadLogPath = @"C:\RaytoolSoftware\2DCutAhead2.0\Logs\AheadLog.txt";
+        public string linuxWarningPath = @"C:\RaytoolSoftware\2DCutAhead2.0\System\LinuxWarning.xml";
+        public string telegramBotToken = "";
+        public string telegramChatId = "";
+        public bool telegramEnabled = false;
+        public string githubRepo = "";
+        public int screenQuality = 55;
+        public double screenScale = 0.75;
+        public int screenFps = 4;
+    }
+
+    public class AlarmEntry
+    {
+        public int id;
+        public string vi;
+        public string en;
+        public string zh;
+    }
+
+    public class AlertItem
+    {
+        public long id;
+        public string time;
+        public string level;   // info, warn, error, success
+        public string type;    // ALARM, ALARM_CLEARED, PAUSED, FINISHED, OFFLINE, ONLINE
+        public string title;
+        public string message;
+    }
+
+    public class TelemetrySnapshot
+    {
+        public bool modbusOnline;
+        public bool wirelessOnline;
+        public string timestamp;
+        public int mode;
+        public string modeName;
+        public int state;
+        public string stateName;
+        public int power;
+        public int freq;
+        public int duty;
+        public int feedOverride;
+        public double speed;
+        public double procTime;
+        public double progress;
+        public double x;
+        public double y;
+        public double z;
+        public double f;
+        public double setCutHeight;
+        public double actualCutHeight;
+        public int planCount;
+        public int finishCount;
+        public string currentFile;
+        public bool hasAlarm;
+        public List<AlarmEntry> alarms = new List<AlarmEntry>();
+    }
+
+    static class NativeWin
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left, Top, Right, Bottom; }
+
+        [DllImport("user32.dll")]
+        public static extern bool SetCursorPos(int X, int Y);
+
+        [DllImport("user32.dll")]
+        public static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
+
+        [DllImport("user32.dll")]
+        public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [DllImport("user32.dll")]
+        public static extern bool SetProcessDPIAware();
+
+        public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
+        public const uint MOUSEEVENTF_LEFTUP = 0x0004;
+        public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+        public const uint MOUSEEVENTF_RIGHTUP = 0x0010;
+        public const uint MOUSEEVENTF_WHEEL = 0x0800;
+        public const uint KEYEVENTF_KEYUP = 0x0002;
+        public const int SW_RESTORE = 9;
+    }
+
+    class Program
+    {
+        public const string SERVER_VERSION = "1.0.0";
+
+        static string BaseDir;
+        static string WwwDir;
+        static string ConfigPath;
+        static AppConfig Config = new AppConfig();
+        static readonly object ConfigLock = new object();
+
+        static readonly JavaScriptSerializer Json = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
+
+        // Auth tokens
+        static readonly HashSet<string> ValidTokens = new HashSet<string>();
+        static readonly object TokenLock = new object();
+
+        // Telemetry
+        static TelemetrySnapshot LatestTelemetry = new TelemetrySnapshot();
+        static readonly object TelemetryLock = new object();
+        static ushort _modbusTxId = 1;
+
+        // Alarm dictionary
+        static readonly Dictionary<int, AlarmEntry> AlarmDict = new Dictionary<int, AlarmEntry>();
+
+        // Alerts ring buffer
+        static readonly List<AlertItem> Alerts = new List<AlertItem>();
+        static readonly object AlertLock = new object();
+        static long _nextAlertId = 1;
+        static readonly HashSet<int> _prevActiveAlarms = new HashSet<int>();
+        static int _prevState = -1;
+        static int _prevFinishCount = -1;
+        static bool _prevModbusOnline = true;
+        static int _modbusFailStreak = 0;
+
+        // WirelessApp 32-key bitmask + safety watchdog
+        static readonly bool[] KeyState = new bool[32];
+        static readonly object KeyLock = new object();
+        static readonly HashSet<int> HoldKeyIndices = new HashSet<int> { 9, 10, 21, 22, 24, 26, 29, 30 };
+        static DateTime _lastHoldPingUtc = DateTime.MinValue;
+        static DateTime _lastClientActivityUtc = DateTime.UtcNow;
+        static bool _wirelessOnline = false;
+
+        // JPEG encoder cache
+        static ImageCodecInfo _jpegCodec;
+
+        static bool IsRunningAsAdmin()
+        {
+            try
+            {
+                WindowsIdentity id = WindowsIdentity.GetCurrent();
+                WindowsPrincipal p = new WindowsPrincipal(id);
+                return p.IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            catch { return false; }
+        }
+
+        static void Main(string[] args)
+        {
+            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | SecurityProtocolType.Tls12;
+            ServicePointManager.DefaultConnectionLimit = 32;
+            try { NativeWin.SetProcessDPIAware(); } catch { }
+
+            BaseDir = AppDomain.CurrentDomain.BaseDirectory;
+            ConfigPath = Path.Combine(BaseDir, "config.json");
+            WwwDir = Path.GetFullPath(Path.Combine(BaseDir, "..", "www"));
+            if (!Directory.Exists(WwwDir))
+            {
+                string alt = Path.Combine(BaseDir, "www");
+                if (Directory.Exists(alt)) WwwDir = alt;
+            }
+
+            _jpegCodec = ImageCodecInfo.GetImageEncoders().FirstOrDefault(c => c.FormatID == ImageFormat.Jpeg.Guid);
+
+            LoadConfig();
+            LoadAlarmDictionary();
+            EnsureUploadDir();
+
+            Console.OutputEncoding = Encoding.UTF8;
+            Console.WriteLine("============================================================");
+            Console.WriteLine("  2DCutAhead2.0 Remote Bridge Server v" + SERVER_VERSION);
+            Console.WriteLine("  Admin mode : " + (IsRunningAsAdmin() ? "YES (Full Screen/Mouse OK)" : "NO (Run as Admin for mouse click into 2DCutAhead)"));
+            Console.WriteLine("  Upload dir : " + Config.uploadDir);
+            Console.WriteLine("  WWW folder : " + WwwDir);
+            Console.WriteLine("  Modbus TCP : " + Config.modbusHost + ":" + Config.modbusPort);
+            Console.WriteLine("  WirelessApp: " + Config.wirelessUrl + " (DogID=" + Config.dogId + ")");
+            Console.WriteLine("============================================================");
+
+            // Start background workers
+            Thread tModbus = new Thread(ModbusPollLoop) { IsBackground = true };
+            tModbus.Start();
+
+            Thread tWatchdog = new Thread(KeyWatchdogLoop) { IsBackground = true };
+            tWatchdog.Start();
+
+            Thread tHeartbeat = new Thread(WirelessHeartbeatLoop) { IsBackground = true };
+            tHeartbeat.Start();
+
+            // Start HTTP listener
+            HttpListener listener = new HttpListener();
+            string prefix = "http://+:" + Config.port + "/";
+            try
+            {
+                listener.Prefixes.Add(prefix);
+                listener.Start();
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[WARN] Cannot bind " + prefix + " (" + ex.Message + "). Trying localhost...");
+                listener = new HttpListener();
+                listener.Prefixes.Add("http://127.0.0.1:" + Config.port + "/");
+                listener.Prefixes.Add("http://localhost:" + Config.port + "/");
+                listener.Start();
+            }
+
+            Console.WriteLine("Server listening on port " + Config.port + ":");
+            foreach (string ip in GetLocalIPs())
+            {
+                Console.WriteLine("  -> http://" + ip + ":" + Config.port + "/");
+            }
+            Console.WriteLine("Press Ctrl+C to stop.");
+
+            Console.CancelKeyPress += delegate(object s, ConsoleCancelEventArgs e)
+            {
+                e.Cancel = true;
+                ReleaseAllKeys("Server shutdown");
+                Environment.Exit(0);
+            };
+
+            while (listener.IsListening)
+            {
+                try
+                {
+                    HttpListenerContext ctx = listener.GetContext();
+                    ThreadPool.QueueUserWorkItem(delegate { HandleRequest(ctx); });
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("[HTTP] " + ex.Message);
+                }
+            }
+        }
+
+        static void LoadConfig()
+        {
+            lock (ConfigLock)
+            {
+                if (File.Exists(ConfigPath))
+                {
+                    try
+                    {
+                        string text = File.ReadAllText(ConfigPath, Encoding.UTF8);
+                        AppConfig loaded = Json.Deserialize<AppConfig>(text);
+                        if (loaded != null) Config = loaded;
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.WriteLine("[WARN] Load config.json failed: " + ex.Message);
+                    }
+                }
+                else
+                {
+                    SaveConfig();
+                }
+            }
+        }
+
+        static void SaveConfig()
+        {
+            lock (ConfigLock)
+            {
+                try
+                {
+                    string json = FormatJson(Json.Serialize(Config));
+                    File.WriteAllText(ConfigPath, json, Encoding.UTF8);
+                }
+                catch (Exception ex)
+                {
+                    Console.WriteLine("[WARN] Save config.json failed: " + ex.Message);
+                }
+            }
+        }
+
+        static void EnsureUploadDir()
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(Config.uploadDir) && !Directory.Exists(Config.uploadDir))
+                    Directory.CreateDirectory(Config.uploadDir);
+            }
+            catch { }
+        }
+
+        static void LoadAlarmDictionary()
+        {
+            // Curated Vietnamese descriptions for common CNC laser alarms
+            Dictionary<int, string> viMap = new Dictionary<int, string>
+            {
+                { 1, "Lỗi servo trục Y" },
+                { 2, "Lỗi servo trục X" },
+                { 3, "Lỗi servo trục Y1" },
+                { 4, "Lỗi servo trục Z" },
+                { 6, "Đầu cắt chạm phôi!" },
+                { 40, "Trục Z vượt giới hạn mềm dưới" },
+                { 60, "Sai số vị trí trục Z quá lớn" },
+                { 141, "Điện dung cảm biến bất thường / tuột dây TRA" },
+                { 934, "Kính bảo vệ dưới chưa đúng vị trí" },
+                { 962, "Điện dung thay đổi >2000 khi thổi khí — kiểm tra vòng sứ bép cắt" },
+                { 1072, "Lỗi theo dõi chiều cao vượt ngưỡng khi đang cắt" },
+                { 1111, "Sau khi thay bép, điện dung tăng >1000 — cần kiểm tra & cân chỉnh" },
+                { 1117, "Đã tắt tia Laser khẩn cấp do có báo động" },
+                { 9036, "Trục Y chạm giới hạn cứng trên (Max)" },
+                { 9045, "Trục Y chạm giới hạn cứng dưới (Min)" },
+                { 10101, "Trục Z quá giới hạn mềm" },
+                { 20021, "Các trục chưa về gốc máy (Home) — hãy về gốc trước" },
+                { 20037, "Chênh lệch điện dung cảm biến quá lớn — cần cân chỉnh (Calibrate)" },
+                { 20038, "Điện dung cảm biến tự thân quá lớn — cần cân chỉnh (Calibrate)" }
+            };
+
+            try
+            {
+                if (File.Exists(Config.linuxWarningPath))
+                {
+                    XmlDocument doc = new XmlDocument();
+                    doc.Load(Config.linuxWarningPath);
+                    XmlNodeList nodes = doc.SelectNodes("//AlarmID");
+                    if (nodes != null)
+                    {
+                        foreach (XmlNode n in nodes)
+                        {
+                            XmlNode idNode = n.SelectSingleNode("ID");
+                            if (idNode == null) continue;
+                            int id;
+                            if (!int.TryParse(idNode.InnerText.Trim(), out id)) continue;
+                            XmlNode enNode = n.SelectSingleNode("en-US");
+                            XmlNode zhNode = n.SelectSingleNode("zh-CN");
+                            AlarmEntry entry = new AlarmEntry
+                            {
+                                id = id,
+                                en = enNode != null ? enNode.InnerText.Trim() : "",
+                                zh = zhNode != null ? zhNode.InnerText.Trim() : "",
+                                vi = viMap.ContainsKey(id) ? viMap[id] : ""
+                            };
+                            AlarmDict[id] = entry;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine("[WARN] Load LinuxWarning.xml failed: " + ex.Message);
+            }
+
+            foreach (KeyValuePair<int, string> kv in viMap)
+            {
+                if (!AlarmDict.ContainsKey(kv.Key))
+                {
+                    AlarmDict[kv.Key] = new AlarmEntry { id = kv.Key, vi = kv.Value, en = kv.Value, zh = "" };
+                }
+            }
+        }
+
+        static AlarmEntry ResolveAlarm(int id)
+        {
+            AlarmEntry e;
+            if (AlarmDict.TryGetValue(id, out e))
+            {
+                return new AlarmEntry
+                {
+                    id = e.id,
+                    vi = !string.IsNullOrEmpty(e.vi) ? e.vi : (!string.IsNullOrEmpty(e.en) ? e.en : ("Mã lỗi #" + id)),
+                    en = e.en,
+                    zh = e.zh
+                };
+            }
+            return new AlarmEntry { id = id, vi = "Mã lỗi #" + id, en = "Alarm #" + id, zh = "" };
+        }
+
+        static string GetModeName(int mode)
+        {
+            switch (mode)
+            {
+                case 2: return "Tự động (Auto)";
+                case 3: return "Thủ công (Manual)";
+                case 5: return "Về gốc (Home)";
+                case 6: return "Lỗi (Error)";
+                case 7: return "Điểm dừng (BreakPoint)";
+                case 8: return "Lùi (LookBack)";
+                case 9: return "Tiến (Forward)";
+                default: return "Mode " + mode;
+            }
+        }
+
+        static string GetStateName(int state)
+        {
+            switch (state)
+            {
+                case 2: return "Đang chạy";
+                case 3: return "Dừng khẩn cấp";
+                case 4: return "Sẵn sàng";
+                case 5: return "Tạm dừng";
+                case 6: return "Đang báo lỗi";
+                default: return "State " + state;
+            }
+        }
+
+        // ==================== MODBUS TCP POLLING (READ-ONLY) ====================
+        static ushort[] ReadInputRegisters(NetworkStream stream, ushort startAddr, ushort count)
+        {
+            ushort tx = _modbusTxId++;
+            byte[] req = new byte[12];
+            req[0] = (byte)(tx >> 8);
+            req[1] = (byte)(tx & 0xFF);
+            req[2] = 0; req[3] = 0; // Protocol ID 0
+            req[4] = 0; req[5] = 6; // Length 6
+            req[6] = 1;             // Unit ID 1
+            req[7] = 4;             // Function 04: Read Input Registers
+            req[8] = (byte)(startAddr >> 8);
+            req[9] = (byte)(startAddr & 0xFF);
+            req[10] = (byte)(count >> 8);
+            req[11] = (byte)(count & 0xFF);
+
+            stream.Write(req, 0, 12);
+
+            byte[] header = ReadExact(stream, 9);
+            if (header == null) return null;
+            int byteCount = header[8];
+            byte[] payload = ReadExact(stream, byteCount);
+            if (payload == null || payload.Length < count * 2) return null;
+
+            ushort[] result = new ushort[count];
+            for (int i = 0; i < count; i++)
+            {
+                result[i] = (ushort)((payload[i * 2] << 8) | payload[i * 2 + 1]);
+            }
+            return result;
+        }
+
+        static byte[] ReadExact(NetworkStream stream, int len)
+        {
+            byte[] buf = new byte[len];
+            int got = 0;
+            while (got < len)
+            {
+                int n = stream.Read(buf, got, len - got);
+                if (n <= 0) return null;
+                got += n;
+            }
+            return buf;
+        }
+
+        static double DecodeModbusFloatDCBA(ushort u0, ushort u1)
+        {
+            // Verified against 2DCutAhead2.0 ModbusDataTypeConvertOp.UshortArrayToFloat (DCBA byte order)
+            byte[] b = new byte[4];
+            b[0] = (byte)(u0 >> 8);
+            b[1] = (byte)(u0 & 0xFF);
+            b[2] = (byte)(u1 >> 8);
+            b[3] = (byte)(u1 & 0xFF);
+            float f = BitConverter.ToSingle(b, 0);
+            if (float.IsNaN(f) || float.IsInfinity(f)) return 0.0;
+            return Math.Round((double)f, 3);
+        }
+
+        static void ModbusPollLoop()
+        {
+            TcpClient tcp = null;
+            NetworkStream stream = null;
+            int slowTick = 0;
+            int cachedPlan = 0, cachedFinish = 0;
+            string cachedFile = "";
+
+            while (true)
+            {
+                try
+                {
+                    if (tcp == null || !tcp.Connected)
+                    {
+                        if (tcp != null) { try { tcp.Close(); } catch { } }
+                        tcp = new TcpClient();
+                        IAsyncResult ar = tcp.BeginConnect(Config.modbusHost, Config.modbusPort, null, null);
+                        if (!ar.AsyncWaitHandle.WaitOne(1000, false) || !tcp.Connected)
+                        {
+                            try { tcp.Close(); } catch { }
+                            tcp = null;
+                            HandleModbusOffline();
+                            Thread.Sleep(1000);
+                            continue;
+                        }
+                        tcp.EndConnect(ar);
+                        tcp.ReceiveTimeout = 1500;
+                        tcp.SendTimeout = 1500;
+                        stream = tcp.GetStream();
+                    }
+
+                    ushort[] ir = ReadInputRegisters(stream, 0, 26);
+                    ushort[] alm = ReadInputRegisters(stream, 600, 16);
+                    if (ir == null || alm == null) throw new IOException("Read failed");
+
+                    slowTick++;
+                    if (slowTick >= 4 || cachedFinish == 0)
+                    {
+                        slowTick = 0;
+                        ushort[] stat = ReadInputRegisters(stream, 300, 4);
+                        if (stat != null)
+                        {
+                            cachedPlan = stat[0];
+                            cachedFinish = stat[1];
+                        }
+                        ushort[] nc = ReadInputRegisters(stream, 800, 48);
+                        if (nc != null)
+                        {
+                            List<byte> bytes = new List<byte>();
+                            for (int i = 0; i < nc.Length; i++)
+                            {
+                                ushort u = nc[i];
+                                if (u == 0) break;
+                                bytes.Add((byte)(u & 0xFF));
+                                byte hi = (byte)(u >> 8);
+                                if (hi != 0) bytes.Add(hi);
+                            }
+                            cachedFile = bytes.Count > 0 ? Encoding.UTF8.GetString(bytes.ToArray()).Trim('\0', ' ') : "";
+                        }
+                    }
+
+                    TelemetrySnapshot snap = new TelemetrySnapshot
+                    {
+                        modbusOnline = true,
+                        wirelessOnline = _wirelessOnline,
+                        timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                        mode = ir[0],
+                        modeName = GetModeName(ir[0]),
+                        state = ir[1],
+                        stateName = GetStateName(ir[1]),
+                        power = ir[2],
+                        freq = ir[3],
+                        duty = ir[4],
+                        feedOverride = ir[5],
+                        speed = DecodeModbusFloatDCBA(ir[6], ir[7]),
+                        procTime = DecodeModbusFloatDCBA(ir[8], ir[9]),
+                        progress = DecodeModbusFloatDCBA(ir[10], ir[11]),
+                        x = DecodeModbusFloatDCBA(ir[12], ir[13]),
+                        y = DecodeModbusFloatDCBA(ir[14], ir[15]),
+                        z = DecodeModbusFloatDCBA(ir[16], ir[17]),
+                        f = DecodeModbusFloatDCBA(ir[18], ir[19]),
+                        setCutHeight = DecodeModbusFloatDCBA(ir[20], ir[21]),
+                        actualCutHeight = DecodeModbusFloatDCBA(ir[22], ir[23]),
+                        planCount = cachedPlan,
+                        finishCount = cachedFinish,
+                        currentFile = cachedFile,
+                        hasAlarm = alm[0] != 0
+                    };
+
+                    for (int i = 1; i < alm.Length; i++)
+                    {
+                        if (alm[i] > 0)
+                        {
+                            int aid = alm[i];
+                            if (!snap.alarms.Any(a => a.id == aid))
+                                snap.alarms.Add(ResolveAlarm(aid));
+                        }
+                    }
+                    if (snap.alarms.Count > 0) snap.hasAlarm = true;
+
+                    lock (TelemetryLock) { LatestTelemetry = snap; }
+
+                    _modbusFailStreak = 0;
+                    EvaluateAlerts(snap);
+                    Thread.Sleep(250);
+                }
+                catch
+                {
+                    if (tcp != null) { try { tcp.Close(); } catch { } tcp = null; stream = null; }
+                    HandleModbusOffline();
+                    Thread.Sleep(1000);
+                }
+            }
+        }
+
+        static void HandleModbusOffline()
+        {
+            _modbusFailStreak++;
+            lock (TelemetryLock)
+            {
+                LatestTelemetry.modbusOnline = false;
+                LatestTelemetry.wirelessOnline = _wirelessOnline;
+                LatestTelemetry.timestamp = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                LatestTelemetry.stateName = "Mất kết nối 2DCutAhead";
+            }
+            if (_prevModbusOnline && _modbusFailStreak >= 5)
+            {
+                _prevModbusOnline = false;
+                AddAlert("warn", "OFFLINE", "Mất kết nối 2DCutAhead2.0", "Không đọc được Modbus TCP cổng " + Config.modbusPort + ". Kiểm tra xem phần mềm 2DCutAhead2.0 có đang mở không.");
+            }
+        }
+
+        static void EvaluateAlerts(TelemetrySnapshot snap)
+        {
+            if (!_prevModbusOnline)
+            {
+                _prevModbusOnline = true;
+                AddAlert("info", "ONLINE", "Đã kết nối lại 2DCutAhead2.0", "Hệ thống CNC đã trực tuyến trở lại.");
+            }
+
+            // 1. Check new Alarms
+            HashSet<int> currentAlarmIds = new HashSet<int>();
+            foreach (AlarmEntry a in snap.alarms)
+            {
+                currentAlarmIds.Add(a.id);
+                if (!_prevActiveAlarms.Contains(a.id))
+                {
+                    string desc = a.vi;
+                    if (!string.IsNullOrEmpty(a.en) && a.en != a.vi) desc += " (" + a.en + ")";
+                    AddAlert("error", "ALARM", "BÁO ĐỘNG MÁY CNC [#" + a.id + "]", desc + "\nFile: " + snap.currentFile + " | X=" + snap.x + ", Y=" + snap.y);
+                }
+            }
+            if (_prevActiveAlarms.Count > 0 && currentAlarmIds.Count == 0)
+            {
+                AddAlert("success", "ALARM_CLEARED", "Đã xóa hết cảnh báo", "Máy CNC không còn lỗi.");
+            }
+            _prevActiveAlarms.Clear();
+            foreach (int id in currentAlarmIds) _prevActiveAlarms.Add(id);
+
+            // 2. Check Running -> Pause
+            if (_prevState == 2 && snap.state == 5)
+            {
+                AddAlert("warn", "PAUSED", "Máy CNC đã TẠM DỪNG (Pause)", "File: " + snap.currentFile + " | Tiến độ: " + snap.progress + "% | Thời gian: " + Math.Round(snap.procTime, 1) + "s");
+            }
+            else if (_prevState == 2 && snap.state == 3)
+            {
+                AddAlert("error", "EMERGENCY", "DỪNG KHẨN CẤP (Emergency Stop)", "Nút dừng khẩn cấp đã được kích hoạt!");
+            }
+            _prevState = snap.state;
+
+            // 3. Check Job Finished (FinishCount incremented)
+            if (_prevFinishCount >= 0 && snap.finishCount > _prevFinishCount)
+            {
+                AddAlert("success", "FINISHED", "Đã cắt xong 1 lượt!", "File: " + snap.currentFile + " | Tổng hoàn thành: " + snap.finishCount + " | Thời gian: " + Math.Round(snap.procTime, 1) + "s");
+            }
+            _prevFinishCount = snap.finishCount;
+        }
+
+        static void AddAlert(string level, string type, string title, string message)
+        {
+            AlertItem item;
+            lock (AlertLock)
+            {
+                item = new AlertItem
+                {
+                    id = _nextAlertId++,
+                    time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"),
+                    level = level,
+                    type = type,
+                    title = title,
+                    message = message
+                };
+                Alerts.Add(item);
+                if (Alerts.Count > 200) Alerts.RemoveAt(0);
+            }
+            Console.WriteLine("[ALERT][" + level.ToUpper() + "] " + title + " - " + message.Replace("\n", " | "));
+
+            if (Config.telegramEnabled && !string.IsNullOrWhiteSpace(Config.telegramBotToken) && !string.IsNullOrWhiteSpace(Config.telegramChatId))
+            {
+                string icon = level == "error" ? "🚨" : (level == "warn" ? "⚠️" : (level == "success" ? "✅" : "ℹ️"));
+                string text = icon + " *" + title + "*\n" + message + "\n🕒 " + item.time;
+                ThreadPool.QueueUserWorkItem(delegate { SendTelegramMessage(Config.telegramBotToken, Config.telegramChatId, text); });
+            }
+        }
+
+        static string SendTelegramMessage(string token, string chatId, string text)
+        {
+            try
+            {
+                string url = "https://api.telegram.org/bot" + token.Trim() + "/sendMessage";
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "POST";
+                req.ContentType = "application/json; charset=utf-8";
+                req.Timeout = 8000;
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["chat_id"] = chatId.Trim();
+                payload["text"] = text;
+                payload["parse_mode"] = "Markdown";
+                byte[] data = Encoding.UTF8.GetBytes(Json.Serialize(payload));
+                using (Stream s = req.GetRequestStream()) { s.Write(data, 0, data.Length); }
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                using (StreamReader sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    return "OK: " + sr.ReadToEnd();
+                }
+            }
+            catch (WebException wex)
+            {
+                string body = "";
+                try
+                {
+                    if (wex.Response != null)
+                        using (StreamReader sr = new StreamReader(wex.Response.GetResponseStream(), Encoding.UTF8))
+                            body = sr.ReadToEnd();
+                }
+                catch { }
+                return "ERR: " + wex.Message + " " + body;
+            }
+            catch (Exception ex)
+            {
+                return "ERR: " + ex.Message;
+            }
+        }
+
+        // ==================== WIRELESS APP (PORT 7788) ====================
+        static string BuildKeyStateString()
+        {
+            char[] c = new char[32];
+            for (int i = 0; i < 32; i++) c[i] = KeyState[i] ? '1' : '0';
+            return new string(c);
+        }
+
+        static bool PostWirelessJson(string path, Dictionary<string, string> body)
+        {
+            try
+            {
+                string url = Config.wirelessUrl.TrimEnd('/') + path;
+                HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+                req.Method = "POST";
+                req.ContentType = "application/json; charset=utf-8";
+                req.Timeout = 1500;
+                byte[] data = Encoding.UTF8.GetBytes(Json.Serialize(body));
+                using (Stream s = req.GetRequestStream()) { s.Write(data, 0, data.Length); }
+                using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+                {
+                    _wirelessOnline = ((int)resp.StatusCode >= 200 && (int)resp.StatusCode < 300);
+                    return _wirelessOnline;
+                }
+            }
+            catch
+            {
+                _wirelessOnline = false;
+                return false;
+            }
+        }
+
+        static bool SendCurrentKeysToWireless()
+        {
+            string bits;
+            lock (KeyLock) { bits = BuildKeyStateString(); }
+            Dictionary<string, string> payload = new Dictionary<string, string>();
+            payload["DogID"] = Config.dogId;
+            payload["KeysState"] = bits;
+            return PostWirelessJson("/PersonInfoQuery/WirelessAppKeysState", payload);
+        }
+
+        static void ReleaseAllKeys(string reason)
+        {
+            bool anyChanged = false;
+            lock (KeyLock)
+            {
+                for (int i = 0; i < 32; i++)
+                {
+                    if (KeyState[i]) { KeyState[i] = false; anyChanged = true; }
+                }
+            }
+            if (anyChanged)
+            {
+                Console.WriteLine("[SAFETY] Released all keys (" + reason + ")");
+                SendCurrentKeysToWireless();
+            }
+        }
+
+        static void KeyWatchdogLoop()
+        {
+            while (true)
+            {
+                Thread.Sleep(100);
+                bool anyHoldActive = false;
+                lock (KeyLock)
+                {
+                    foreach (int idx in HoldKeyIndices)
+                    {
+                        if (KeyState[idx]) { anyHoldActive = true; break; }
+                    }
+                    if (anyHoldActive && (DateTime.UtcNow - _lastHoldPingUtc).TotalMilliseconds > 750)
+                    {
+                        foreach (int idx in HoldKeyIndices) KeyState[idx] = false;
+                        Console.WriteLine("[WATCHDOG] Hold keepalive timeout (>750ms) -> auto released Jog keys!");
+                        SendCurrentKeysToWireless();
+                    }
+                }
+            }
+        }
+
+        static void WirelessHeartbeatLoop()
+        {
+            while (true)
+            {
+                try
+                {
+                    // Send ClientLinkState heartbeat every 1.2s when any client was recently active or hold key active
+                    Dictionary<string, string> payload = new Dictionary<string, string>();
+                    payload["DogID"] = Config.dogId;
+                    payload["StateOk"] = "ok";
+                    PostWirelessJson("/PersonInfoQuery/ClientLinkState", payload);
+                }
+                catch { }
+                Thread.Sleep(1200);
+            }
+        }
+
+        // ==================== SCREEN CAPTURE & INPUT ====================
+        static Rectangle GetCaptureRect(bool targetWindow)
+        {
+            if (targetWindow)
+            {
+                try
+                {
+                    Process[] procs = Process.GetProcessesByName("2DCutAhead2.0");
+                    if (procs != null && procs.Length > 0 && procs[0].MainWindowHandle != IntPtr.Zero)
+                    {
+                        NativeWin.RECT r;
+                        if (NativeWin.GetWindowRect(procs[0].MainWindowHandle, out r))
+                        {
+                            int w = r.Right - r.Left;
+                            int h = r.Bottom - r.Top;
+                            if (w > 100 && h > 100)
+                                return new Rectangle(r.Left, r.Top, w, h);
+                        }
+                    }
+                }
+                catch { }
+            }
+            return Screen.PrimaryScreen.Bounds;
+        }
+
+        static byte[] CaptureScreenJpeg(int quality, double scale, bool targetWindow)
+        {
+            Rectangle rect = GetCaptureRect(targetWindow);
+            if (quality < 15) quality = 15;
+            if (quality > 90) quality = 90;
+            if (scale < 0.25) scale = 0.25;
+            if (scale > 1.0) scale = 1.0;
+
+            using (Bitmap bmp = new Bitmap(rect.Width, rect.Height, PixelFormat.Format24bppRgb))
+            {
+                using (Graphics g = Graphics.FromImage(bmp))
+                {
+                    g.CopyFromScreen(rect.Left, rect.Top, 0, 0, rect.Size, CopyPixelOperation.SourceCopy);
+                }
+
+                Bitmap toEncode = bmp;
+                Bitmap resized = null;
+                if (scale < 0.99)
+                {
+                    int nw = Math.Max(160, (int)(rect.Width * scale));
+                    int nh = Math.Max(90, (int)(rect.Height * scale));
+                    resized = new Bitmap(nw, nh, PixelFormat.Format24bppRgb);
+                    using (Graphics g2 = Graphics.FromImage(resized))
+                    {
+                        g2.InterpolationMode = InterpolationMode.Bilinear;
+                        g2.DrawImage(bmp, 0, 0, nw, nh);
+                    }
+                    toEncode = resized;
+                }
+
+                try
+                {
+                    using (MemoryStream ms = new MemoryStream())
+                    {
+                        if (_jpegCodec != null)
+                        {
+                            EncoderParameters ep = new EncoderParameters(1);
+                            ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+                            toEncode.Save(ms, _jpegCodec, ep);
+                        }
+                        else
+                        {
+                            toEncode.Save(ms, ImageFormat.Jpeg);
+                        }
+                        return ms.ToArray();
+                    }
+                }
+                finally
+                {
+                    if (resized != null) resized.Dispose();
+                }
+            }
+        }
+
+        static void PerformMouseAction(string action, double nx, double ny, int delta, bool targetWindow)
+        {
+            Rectangle rect = GetCaptureRect(targetWindow);
+            int x = rect.Left + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, nx)) * rect.Width);
+            int y = rect.Top + (int)Math.Round(Math.Max(0.0, Math.Min(1.0, ny)) * rect.Height);
+
+            NativeWin.SetCursorPos(x, y);
+            Thread.Sleep(15);
+
+            switch (action)
+            {
+                case "click":
+                    NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+                    Thread.Sleep(25);
+                    NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+                    break;
+                case "dblclick":
+                    NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+                    Thread.Sleep(20);
+                    NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+                    Thread.Sleep(60);
+                    NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+                    Thread.Sleep(20);
+                    NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+                    break;
+                case "rightclick":
+                    NativeWin.mouse_event(NativeWin.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, UIntPtr.Zero);
+                    Thread.Sleep(25);
+                    NativeWin.mouse_event(NativeWin.MOUSEEVENTF_RIGHTUP, 0, 0, 0, UIntPtr.Zero);
+                    break;
+                case "down":
+                    NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+                    break;
+                case "move":
+                    break;
+                case "up":
+                    NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+                    break;
+                case "wheel":
+                    NativeWin.mouse_event(NativeWin.MOUSEEVENTF_WHEEL, 0, 0, delta, UIntPtr.Zero);
+                    break;
+            }
+        }
+
+        static void PerformKeyboardAction(string action, string value)
+        {
+            if (string.IsNullOrEmpty(value)) return;
+            if (action == "text")
+            {
+                SendKeys.SendWait(value);
+                return;
+            }
+
+            // Shortcut / Special key
+            Dictionary<string, byte> vkMap = new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "ENTER", 0x0D }, { "ESC", 0x1B }, { "ESCAPE", 0x1B }, { "SPACE", 0x20 },
+                { "TAB", 0x09 }, { "BACKSPACE", 0x08 }, { "DELETE", 0x2E }, { "DEL", 0x2E },
+                { "LEFT", 0x25 }, { "UP", 0x26 }, { "RIGHT", 0x27 }, { "DOWN", 0x28 },
+                { "F1", 0x70 }, { "F2", 0x71 }, { "F3", 0x72 }, { "F4", 0x73 },
+                { "F5", 0x74 }, { "F6", 0x75 }, { "F7", 0x76 }, { "F8", 0x77 },
+                { "CTRL", 0x11 }, { "ALT", 0x12 }, { "SHIFT", 0x10 }
+            };
+
+            string[] parts = value.Split('+');
+            List<byte> keys = new List<byte>();
+            foreach (string raw in parts)
+            {
+                string p = raw.Trim();
+                byte vk;
+                if (vkMap.TryGetValue(p, out vk)) keys.Add(vk);
+                else if (p.Length == 1)
+                {
+                    char ch = char.ToUpperInvariant(p[0]);
+                    if ((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))
+                        keys.Add((byte)ch);
+                }
+            }
+            if (keys.Count == 0) return;
+
+            for (int i = 0; i < keys.Count; i++)
+            {
+                NativeWin.keybd_event(keys[i], 0, 0, UIntPtr.Zero);
+                Thread.Sleep(15);
+            }
+            for (int i = keys.Count - 1; i >= 0; i--)
+            {
+                NativeWin.keybd_event(keys[i], 0, NativeWin.KEYEVENTF_KEYUP, UIntPtr.Zero);
+                Thread.Sleep(15);
+            }
+        }
+
+        // ==================== HTTP HANDLER ====================
+        static void HandleRequest(HttpListenerContext ctx)
+        {
+            HttpListenerRequest req = ctx.Request;
+            HttpListenerResponse res = ctx.Response;
+            AddCors(res);
+
+            if (req.HttpMethod == "OPTIONS")
+            {
+                res.StatusCode = 204;
+                res.Close();
+                return;
+            }
+
+            string path = req.Url.AbsolutePath;
+            try
+            {
+                // Public endpoints
+                if (path == "/api/server-info")
+                {
+                    WriteJson(res, BuildServerInfo());
+                    return;
+                }
+                if (path == "/api/auth/login" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    string pin = GetStr(body, "pin", "");
+                    if (pin == Config.pin)
+                    {
+                        string token = Guid.NewGuid().ToString("N");
+                        lock (TokenLock) { ValidTokens.Add(token); }
+                        Dictionary<string, object> resp = new Dictionary<string, object>();
+                        resp["ok"] = true;
+                        resp["token"] = token;
+                        resp["serverInfo"] = BuildServerInfo();
+                        WriteJson(res, resp);
+                    }
+                    else
+                    {
+                        res.StatusCode = 401;
+                        WriteJson(res, new Dictionary<string, object> { { "ok", false }, { "error", "Sai mã PIN!" } });
+                    }
+                    return;
+                }
+
+                // Static Web UI files
+                if (!path.StartsWith("/api/"))
+                {
+                    ServeStaticFile(res, path);
+                    return;
+                }
+
+                // Authenticated API endpoints
+                if (!IsAuthorized(req))
+                {
+                    res.StatusCode = 401;
+                    WriteJson(res, new Dictionary<string, object> { { "ok", false }, { "error", "Chưa đăng nhập hoặc phiên hết hạn" } });
+                    return;
+                }
+
+                _lastClientActivityUtc = DateTime.UtcNow;
+
+                if (path == "/api/status")
+                {
+                    TelemetrySnapshot snap;
+                    lock (TelemetryLock) { snap = LatestTelemetry; }
+                    string keyBits;
+                    lock (KeyLock) { keyBits = BuildKeyStateString(); }
+                    long latestAlertId;
+                    lock (AlertLock) { latestAlertId = Alerts.Count > 0 ? Alerts[Alerts.Count - 1].id : 0; }
+
+                    Dictionary<string, object> outObj = new Dictionary<string, object>();
+                    outObj["telemetry"] = snap;
+                    outObj["keysState"] = keyBits;
+                    outObj["latestAlertId"] = latestAlertId;
+                    outObj["isAdmin"] = IsRunningAsAdmin();
+                    outObj["version"] = SERVER_VERSION;
+                    WriteJson(res, outObj);
+                    return;
+                }
+
+                if (path == "/api/alerts")
+                {
+                    long since = 0;
+                    long.TryParse(req.QueryString["since"], out since);
+                    List<AlertItem> list;
+                    lock (AlertLock)
+                    {
+                        list = Alerts.Where(a => a.id > since).ToList();
+                    }
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "alerts", list } });
+                    return;
+                }
+
+                if (path == "/api/alerts/clear" && req.HttpMethod == "POST")
+                {
+                    lock (AlertLock) { Alerts.Clear(); }
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true } });
+                    return;
+                }
+
+                if (path == "/api/logs")
+                {
+                    int lines = 80;
+                    int.TryParse(req.QueryString["lines"], out lines);
+                    if (lines < 10) lines = 10;
+                    if (lines > 300) lines = 300;
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "lines", ReadRecentLogs(lines) } });
+                    return;
+                }
+
+                // ---- WirelessApp Key Control ----
+                if (path == "/api/key/tap" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    int idx = GetInt(body, "keyIndex", -1);
+                    int dur = GetInt(body, "durationMs", 150);
+                    if (idx < 0 || idx > 31) { res.StatusCode = 400; WriteJson(res, Err("Invalid keyIndex")); return; }
+                    if (dur < 50) dur = 50;
+                    if (dur > 600) dur = 600;
+
+                    lock (KeyLock) { KeyState[idx] = true; }
+                    bool sent = SendCurrentKeysToWireless();
+                    Thread.Sleep(dur);
+                    lock (KeyLock) { KeyState[idx] = false; }
+                    SendCurrentKeysToWireless();
+
+                    WriteJson(res, new Dictionary<string, object> { { "ok", sent }, { "keyIndex", idx } });
+                    return;
+                }
+
+                if (path == "/api/key/toggle" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    int idx = GetInt(body, "keyIndex", -1);
+                    bool pressed = GetBool(body, "pressed", false);
+                    if (idx < 0 || idx > 31) { res.StatusCode = 400; WriteJson(res, Err("Invalid keyIndex")); return; }
+                    lock (KeyLock)
+                    {
+                        // Mutually exclusive LowSpeed (23) / HighSpeed (27)
+                        if (pressed && idx == 23) KeyState[27] = false;
+                        if (pressed && idx == 27) KeyState[23] = false;
+                        KeyState[idx] = pressed;
+                    }
+                    bool sent = SendCurrentKeysToWireless();
+                    WriteJson(res, new Dictionary<string, object> { { "ok", sent }, { "keysState", BuildKeyStateString() } });
+                    return;
+                }
+
+                if (path == "/api/key/hold" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    int idx = GetInt(body, "keyIndex", -1);
+                    bool pressed = GetBool(body, "pressed", false);
+                    if (idx < 0 || idx > 31) { res.StatusCode = 400; WriteJson(res, Err("Invalid keyIndex")); return; }
+
+                    lock (KeyLock)
+                    {
+                        if (pressed)
+                        {
+                            // Clear opposite/other hold keys for safety
+                            foreach (int h in HoldKeyIndices) KeyState[h] = false;
+                            KeyState[idx] = true;
+                            _lastHoldPingUtc = DateTime.UtcNow;
+                        }
+                        else
+                        {
+                            KeyState[idx] = false;
+                        }
+                    }
+                    bool sent = SendCurrentKeysToWireless();
+                    WriteJson(res, new Dictionary<string, object> { { "ok", sent }, { "keysState", BuildKeyStateString() } });
+                    return;
+                }
+
+                if (path == "/api/key/ping" && req.HttpMethod == "POST")
+                {
+                    lock (KeyLock) { _lastHoldPingUtc = DateTime.UtcNow; }
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true } });
+                    return;
+                }
+
+                if (path == "/api/key/release-all" && req.HttpMethod == "POST")
+                {
+                    ReleaseAllKeys("User release-all");
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true } });
+                    return;
+                }
+
+                // ---- Live Screen & Remote Mouse/Keyboard ----
+                if (path == "/api/screen.jpg")
+                {
+                    int q = Config.screenQuality;
+                    double sc = Config.screenScale;
+                    bool win = req.QueryString["window"] == "1";
+                    if (!string.IsNullOrEmpty(req.QueryString["q"])) int.TryParse(req.QueryString["q"], out q);
+                    if (!string.IsNullOrEmpty(req.QueryString["scale"])) double.TryParse(req.QueryString["scale"], System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out sc);
+
+                    byte[] jpg = CaptureScreenJpeg(q, sc, win);
+                    res.ContentType = "image/jpeg";
+                    res.Headers["Cache-Control"] = "no-store, no-cache, must-revalidate";
+                    res.ContentLength64 = jpg.Length;
+                    res.OutputStream.Write(jpg, 0, jpg.Length);
+                    res.Close();
+                    return;
+                }
+
+                if (path == "/api/mouse" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    string action = GetStr(body, "action", "click");
+                    double nx = GetDouble(body, "nx", 0.5);
+                    double ny = GetDouble(body, "ny", 0.5);
+                    int delta = GetInt(body, "delta", 0);
+                    bool win = GetBool(body, "window", false);
+                    PerformMouseAction(action, nx, ny, delta, win);
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "isAdmin", IsRunningAsAdmin() } });
+                    return;
+                }
+
+                if (path == "/api/keyboard" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    string action = GetStr(body, "action", "shortcut");
+                    string val = GetStr(body, "value", "");
+                    PerformKeyboardAction(action, val);
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true } });
+                    return;
+                }
+
+                if (path == "/api/window/focus" && req.HttpMethod == "POST")
+                {
+                    bool ok = false;
+                    try
+                    {
+                        Process[] procs = Process.GetProcessesByName("2DCutAhead2.0");
+                        if (procs.Length > 0 && procs[0].MainWindowHandle != IntPtr.Zero)
+                        {
+                            if (NativeWin.IsIconic(procs[0].MainWindowHandle))
+                                NativeWin.ShowWindow(procs[0].MainWindowHandle, NativeWin.SW_RESTORE);
+                            ok = NativeWin.SetForegroundWindow(procs[0].MainWindowHandle);
+                        }
+                    }
+                    catch { }
+                    WriteJson(res, new Dictionary<string, object> { { "ok", ok } });
+                    return;
+                }
+
+                // ---- File Manager (E:\ban ve) ----
+                if (path == "/api/files" && req.HttpMethod == "GET")
+                {
+                    string subdir = req.QueryString["subdir"] ?? "";
+                    string targetDir = ResolveSafePath(subdir);
+                    if (targetDir == null || !Directory.Exists(targetDir))
+                    {
+                        res.StatusCode = 404;
+                        WriteJson(res, Err("Không tìm thấy thư mục"));
+                        return;
+                    }
+                    List<object> items = new List<object>();
+                    foreach (DirectoryInfo d in new DirectoryInfo(targetDir).GetDirectories().OrderBy(x => x.Name))
+                    {
+                        items.Add(new Dictionary<string, object>
+                        {
+                            { "name", d.Name },
+                            { "isDir", true },
+                            { "size", 0 },
+                            { "modified", d.LastWriteTime.ToString("yyyy-MM-dd HH:mm") },
+                            { "relPath", string.IsNullOrEmpty(subdir) ? d.Name : (subdir.TrimEnd('\\', '/') + "/" + d.Name) }
+                        });
+                    }
+                    foreach (FileInfo f in new DirectoryInfo(targetDir).GetFiles().OrderByDescending(x => x.LastWriteTime))
+                    {
+                        items.Add(new Dictionary<string, object>
+                        {
+                            { "name", f.Name },
+                            { "isDir", false },
+                            { "size", f.Length },
+                            { "modified", f.LastWriteTime.ToString("yyyy-MM-dd HH:mm") },
+                            { "relPath", string.IsNullOrEmpty(subdir) ? f.Name : (subdir.TrimEnd('\\', '/') + "/" + f.Name) }
+                        });
+                    }
+                    WriteJson(res, new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "rootDir", Config.uploadDir },
+                        { "subdir", subdir },
+                        { "items", items }
+                    });
+                    return;
+                }
+
+                if (path == "/api/files/upload" && req.HttpMethod == "POST")
+                {
+                    string fileName = req.QueryString["name"];
+                    if (string.IsNullOrEmpty(fileName)) fileName = req.Headers["X-File-Name"];
+                    if (!string.IsNullOrEmpty(fileName)) fileName = Uri.UnescapeDataString(fileName);
+                    fileName = SanitizeFileName(fileName);
+                    if (string.IsNullOrEmpty(fileName)) { res.StatusCode = 400; WriteJson(res, Err("Tên file không hợp lệ")); return; }
+
+                    string subdir = req.QueryString["subdir"] ?? "";
+                    string targetDir = ResolveSafePath(subdir);
+                    if (targetDir == null) { res.StatusCode = 400; WriteJson(res, Err("Thư mục không hợp lệ")); return; }
+                    if (!Directory.Exists(targetDir)) Directory.CreateDirectory(targetDir);
+
+                    string fullPath = Path.Combine(targetDir, fileName);
+                    using (FileStream fs = new FileStream(fullPath, FileMode.Create, FileAccess.Write))
+                    {
+                        req.InputStream.CopyTo(fs);
+                    }
+                    FileInfo fi = new FileInfo(fullPath);
+                    Console.WriteLine("[FILE] Uploaded: " + fullPath + " (" + fi.Length + " bytes)");
+                    WriteJson(res, new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "path", fullPath },
+                        { "name", fileName },
+                        { "size", fi.Length }
+                    });
+                    return;
+                }
+
+                if (path == "/api/files" && req.HttpMethod == "DELETE")
+                {
+                    string rel = req.QueryString["path"] ?? "";
+                    string full = ResolveSafePath(rel);
+                    if (full == null || full.Equals(Path.GetFullPath(Config.uploadDir), StringComparison.OrdinalIgnoreCase))
+                    {
+                        res.StatusCode = 400; WriteJson(res, Err("Đường dẫn không hợp lệ")); return;
+                    }
+                    if (File.Exists(full)) { File.Delete(full); WriteJson(res, new Dictionary<string, object> { { "ok", true } }); return; }
+                    if (Directory.Exists(full)) { Directory.Delete(full, true); WriteJson(res, new Dictionary<string, object> { { "ok", true } }); return; }
+                    res.StatusCode = 404; WriteJson(res, Err("File không tồn tại"));
+                    return;
+                }
+
+                if (path == "/api/files/mkdir" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    string rel = GetStr(body, "path", "");
+                    string full = ResolveSafePath(rel);
+                    if (full == null) { res.StatusCode = 400; WriteJson(res, Err("Tên thư mục không hợp lệ")); return; }
+                    Directory.CreateDirectory(full);
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true } });
+                    return;
+                }
+
+                if (path == "/api/files/copy-path" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    string rel = GetStr(body, "path", "");
+                    string full = ResolveSafePath(rel);
+                    if (full == null || !File.Exists(full)) { res.StatusCode = 404; WriteJson(res, Err("File không tồn tại")); return; }
+                    Thread sta = new Thread(new ThreadStart(delegate { try { Clipboard.SetText(full); } catch { } }));
+                    sta.SetApartmentState(ApartmentState.STA);
+                    sta.Start();
+                    sta.Join(1000);
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "fullPath", full } });
+                    return;
+                }
+
+                // ---- Settings & Telegram ----
+                if (path == "/api/settings" && req.HttpMethod == "GET")
+                {
+                    lock (ConfigLock)
+                    {
+                        Dictionary<string, object> cfg = new Dictionary<string, object>
+                        {
+                            { "port", Config.port },
+                            { "dogId", Config.dogId },
+                            { "uploadDir", Config.uploadDir },
+                            { "telegramBotToken", Config.telegramBotToken },
+                            { "telegramChatId", Config.telegramChatId },
+                            { "telegramEnabled", Config.telegramEnabled },
+                            { "githubRepo", Config.githubRepo },
+                            { "screenQuality", Config.screenQuality },
+                            { "screenScale", Config.screenScale },
+                            { "screenFps", Config.screenFps }
+                        };
+                        WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "settings", cfg } });
+                    }
+                    return;
+                }
+
+                if (path == "/api/settings" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    lock (ConfigLock)
+                    {
+                        if (body.ContainsKey("newPin"))
+                        {
+                            string np = GetStr(body, "newPin", "").Trim();
+                            if (np.Length >= 4) Config.pin = np;
+                        }
+                        if (body.ContainsKey("uploadDir")) Config.uploadDir = GetStr(body, "uploadDir", Config.uploadDir).Trim();
+                        if (body.ContainsKey("dogId")) Config.dogId = GetStr(body, "dogId", Config.dogId).Trim();
+                        if (body.ContainsKey("telegramBotToken")) Config.telegramBotToken = GetStr(body, "telegramBotToken", "").Trim();
+                        if (body.ContainsKey("telegramChatId")) Config.telegramChatId = GetStr(body, "telegramChatId", "").Trim();
+                        if (body.ContainsKey("telegramEnabled")) Config.telegramEnabled = GetBool(body, "telegramEnabled", false);
+                        if (body.ContainsKey("githubRepo")) Config.githubRepo = GetStr(body, "githubRepo", "").Trim();
+                        if (body.ContainsKey("screenQuality")) Config.screenQuality = GetInt(body, "screenQuality", Config.screenQuality);
+                        if (body.ContainsKey("screenScale")) Config.screenScale = GetDouble(body, "screenScale", Config.screenScale);
+                        if (body.ContainsKey("screenFps")) Config.screenFps = GetInt(body, "screenFps", Config.screenFps);
+                    }
+                    EnsureUploadDir();
+                    SaveConfig();
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true } });
+                    return;
+                }
+
+                if (path == "/api/telegram/test" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    string tok = GetStr(body, "telegramBotToken", Config.telegramBotToken);
+                    string cid = GetStr(body, "telegramChatId", Config.telegramChatId);
+                    if (string.IsNullOrWhiteSpace(tok) || string.IsNullOrWhiteSpace(cid))
+                    {
+                        res.StatusCode = 400;
+                        WriteJson(res, Err("Vui lòng nhập đầy đủ Bot Token và Chat ID"));
+                        return;
+                    }
+                    string r = SendTelegramMessage(tok, cid, "✅ *2DCutAhead2.0 Remote* kết nối Telegram Bot thành công!\n🕒 " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                    bool ok = r.StartsWith("OK:");
+                    WriteJson(res, new Dictionary<string, object> { { "ok", ok }, { "detail", r } });
+                    return;
+                }
+
+                res.StatusCode = 404;
+                WriteJson(res, Err("API not found: " + path));
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    res.StatusCode = 500;
+                    WriteJson(res, Err(ex.Message));
+                }
+                catch { }
+            }
+        }
+
+        // ==================== HELPERS ====================
+        static Dictionary<string, object> BuildServerInfo()
+        {
+            List<string> ips = GetLocalIPs();
+            string tailscaleIp = ips.FirstOrDefault(ip => ip.StartsWith("100."));
+            return new Dictionary<string, object>
+            {
+                { "version", SERVER_VERSION },
+                { "port", Config.port },
+                { "ips", ips },
+                { "tailscaleIp", tailscaleIp ?? "" },
+                { "isAdmin", IsRunningAsAdmin() },
+                { "githubRepo", Config.githubRepo },
+                { "uploadDir", Config.uploadDir }
+            };
+        }
+
+        static List<string> GetLocalIPs()
+        {
+            List<string> list = new List<string>();
+            try
+            {
+                foreach (NetworkInterface ni in NetworkInterface.GetAllNetworkInterfaces())
+                {
+                    if (ni.OperationalStatus != OperationalStatus.Up) continue;
+                    if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
+                    foreach (UnicastIPAddressInformation ua in ni.GetIPProperties().UnicastAddresses)
+                    {
+                        if (ua.Address.AddressFamily == AddressFamily.InterNetwork)
+                        {
+                            string s = ua.Address.ToString();
+                            if (!s.StartsWith("169.254.") && !list.Contains(s)) list.Add(s);
+                        }
+                    }
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        static bool IsAuthorized(HttpListenerRequest req)
+        {
+            string tok = req.Headers["X-Auth-Token"];
+            if (string.IsNullOrEmpty(tok)) tok = req.QueryString["token"];
+            if (string.IsNullOrEmpty(tok)) return false;
+            // Allow PIN directly as fallback for simple scripts if prefixed or exact token match
+            lock (TokenLock) { return ValidTokens.Contains(tok); }
+        }
+
+        static string ResolveSafePath(string rel)
+        {
+            try
+            {
+                string root = Path.GetFullPath(Config.uploadDir);
+                if (string.IsNullOrWhiteSpace(rel)) return root;
+                string clean = rel.Replace('/', '\\').TrimStart('\\');
+                string full = Path.GetFullPath(Path.Combine(root, clean));
+                if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) return null;
+                return full;
+            }
+            catch { return null; }
+        }
+
+        static string SanitizeFileName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return "";
+            string justName = Path.GetFileName(name.Trim());
+            foreach (char c in Path.GetInvalidFileNameChars()) justName = justName.Replace(c, '_');
+            return justName;
+        }
+
+        static List<string> ReadRecentLogs(int maxLines)
+        {
+            List<string> result = new List<string>();
+            try
+            {
+                if (!File.Exists(Config.aheadLogPath)) return result;
+                using (FileStream fs = new FileStream(Config.aheadLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    long len = fs.Length;
+                    long start = Math.Max(0, len - 64 * 1024);
+                    fs.Seek(start, SeekOrigin.Begin);
+                    using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                    {
+                        if (start > 0) sr.ReadLine(); // skip partial line
+                        List<string> all = new List<string>();
+                        string line;
+                        while ((line = sr.ReadLine()) != null)
+                        {
+                            if (line.Contains("OPCWrite@") || line.Contains("ThriftOp@")) continue;
+                            all.Add(line);
+                        }
+                        int skip = Math.Max(0, all.Count - maxLines);
+                        for (int i = skip; i < all.Count; i++) result.Add(all[i]);
+                    }
+                }
+            }
+            catch { }
+            return result;
+        }
+
+        static void ServeStaticFile(HttpListenerResponse res, string urlPath)
+        {
+            if (string.IsNullOrEmpty(urlPath) || urlPath == "/") urlPath = "/index.html";
+            string rel = urlPath.TrimStart('/').Replace('/', '\\');
+            string root = Path.GetFullPath(WwwDir);
+            string full = Path.GetFullPath(Path.Combine(root, rel));
+            if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
+            {
+                res.StatusCode = 404;
+                byte[] b = Encoding.UTF8.GetBytes("Not found");
+                res.OutputStream.Write(b, 0, b.Length);
+                res.Close();
+                return;
+            }
+
+            string ext = Path.GetExtension(full).ToLowerInvariant();
+            if (ext == ".html") res.ContentType = "text/html; charset=utf-8";
+            else if (ext == ".css") res.ContentType = "text/css; charset=utf-8";
+            else if (ext == ".js") res.ContentType = "application/javascript; charset=utf-8";
+            else if (ext == ".json") res.ContentType = "application/json; charset=utf-8";
+            else if (ext == ".png") res.ContentType = "image/png";
+            else if (ext == ".svg") res.ContentType = "image/svg+xml";
+            else if (ext == ".ico") res.ContentType = "image/x-icon";
+            else res.ContentType = "application/octet-stream";
+
+            byte[] data = File.ReadAllBytes(full);
+            res.ContentLength64 = data.Length;
+            res.OutputStream.Write(data, 0, data.Length);
+            res.Close();
+        }
+
+        static void AddCors(HttpListenerResponse res)
+        {
+            res.Headers["Access-Control-Allow-Origin"] = "*";
+            res.Headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS";
+            res.Headers["Access-Control-Allow-Headers"] = "Content-Type, X-Auth-Token, X-File-Name";
+        }
+
+        static void WriteJson(HttpListenerResponse res, object obj)
+        {
+            byte[] data = Encoding.UTF8.GetBytes(Json.Serialize(obj));
+            res.ContentType = "application/json; charset=utf-8";
+            res.ContentLength64 = data.Length;
+            res.OutputStream.Write(data, 0, data.Length);
+            res.Close();
+        }
+
+        static Dictionary<string, object> Err(string msg)
+        {
+            return new Dictionary<string, object> { { "ok", false }, { "error", msg } };
+        }
+
+        static Dictionary<string, object> ReadJsonBody(HttpListenerRequest req)
+        {
+            try
+            {
+                using (StreamReader sr = new StreamReader(req.InputStream, Encoding.UTF8))
+                {
+                    string s = sr.ReadToEnd();
+                    if (string.IsNullOrWhiteSpace(s)) return new Dictionary<string, object>();
+                    Dictionary<string, object> d = Json.Deserialize<Dictionary<string, object>>(s);
+                    return d ?? new Dictionary<string, object>();
+                }
+            }
+            catch { return new Dictionary<string, object>(); }
+        }
+
+        static string GetStr(Dictionary<string, object> d, string k, string def)
+        {
+            object v;
+            if (d != null && d.TryGetValue(k, out v) && v != null) return Convert.ToString(v);
+            return def;
+        }
+
+        static int GetInt(Dictionary<string, object> d, string k, int def)
+        {
+            object v;
+            if (d != null && d.TryGetValue(k, out v) && v != null)
+            {
+                int r;
+                if (int.TryParse(Convert.ToString(v), out r)) return r;
+            }
+            return def;
+        }
+
+        static double GetDouble(Dictionary<string, object> d, string k, double def)
+        {
+            object v;
+            if (d != null && d.TryGetValue(k, out v) && v != null)
+            {
+                double r;
+                if (double.TryParse(Convert.ToString(v), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out r)) return r;
+            }
+            return def;
+        }
+
+        static bool GetBool(Dictionary<string, object> d, string k, bool def)
+        {
+            object v;
+            if (d != null && d.TryGetValue(k, out v) && v != null)
+            {
+                bool r;
+                if (bool.TryParse(Convert.ToString(v), out r)) return r;
+            }
+            return def;
+        }
+
+        static string FormatJson(string raw)
+        {
+            StringBuilder sb = new StringBuilder();
+            bool inStr = false;
+            int indent = 0;
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char ch = raw[i];
+                if (ch == '"' && (i == 0 || raw[i - 1] != '\\')) inStr = !inStr;
+                if (!inStr)
+                {
+                    if (ch == '{' || ch == '[') { sb.Append(ch); sb.AppendLine(); indent++; sb.Append(' ', indent * 2); }
+                    else if (ch == '}' || ch == ']') { sb.AppendLine(); indent = Math.Max(0, indent - 1); sb.Append(' ', indent * 2); sb.Append(ch); }
+                    else if (ch == ',') { sb.Append(ch); sb.AppendLine(); sb.Append(' ', indent * 2); }
+                    else if (ch == ':') { sb.Append(": "); }
+                    else if (!char.IsWhiteSpace(ch)) { sb.Append(ch); }
+                }
+                else sb.Append(ch);
+            }
+            return sb.ToString();
+        }
+    }
+}

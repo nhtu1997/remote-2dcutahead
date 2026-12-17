@@ -1,0 +1,941 @@
+(function () {
+  "use strict";
+
+  const APP_VERSION = "1.0.0";
+  const isAndroid = typeof window.AndroidBridge !== "undefined";
+
+  const state = {
+    serverUrl: localStorage.getItem("cnc_server_url") || detectDefaultServerUrl(),
+    lanUrl: localStorage.getItem("cnc_lan_url") || "http://192.168.1.10:8899",
+    tailscaleUrl: localStorage.getItem("cnc_tailscale_url") || "http://100.121.86.11:8899",
+    token: localStorage.getItem("cnc_token") || "",
+    confirmStart: localStorage.getItem("cnc_confirm_start") !== "false",
+    lastAlertId: Number(localStorage.getItem("cnc_last_alert_id") || "0"),
+    unreadAlerts: 0,
+    activeTab: "control",
+    currentSubdir: "",
+    filesCache: [],
+    screenStreaming: false,
+    screenTimer: null,
+    mouseMode: "view",
+    isDragging: false,
+    holdingKey: null,
+    holdPingTimer: null,
+    toggleStates: { 19: false, 23: false, 27: false, 31: false },
+    statusTimer: null,
+    alertsTimer: null
+  };
+
+  function detectDefaultServerUrl() {
+    if (window.location.protocol.startsWith("http") && window.location.host && window.location.hostname !== "appassets.androidplatform.net") {
+      return window.location.origin;
+    }
+    return "http://100.121.86.11:8899";
+  }
+
+  function $(id) { return document.getElementById(id); }
+
+  function haptic(ms) {
+    try {
+      if (isAndroid && window.AndroidBridge.vibrate) window.AndroidBridge.vibrate(ms || 25);
+      else if (navigator.vibrate) navigator.vibrate(ms || 25);
+    } catch (_) {}
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2500);
+  }
+
+  function showConfirm(title, body) {
+    return new Promise((resolve) => {
+      $("confirmTitle").textContent = title;
+      $("confirmBody").textContent = body;
+      $("confirmModal").classList.remove("hidden");
+      const cleanup = (ok) => {
+        $("confirmModal").classList.add("hidden");
+        $("btnConfirmOk").onclick = null;
+        $("btnConfirmCancel").onclick = null;
+        resolve(ok);
+      };
+      $("btnConfirmOk").onclick = () => cleanup(true);
+      $("btnConfirmCancel").onclick = () => cleanup(false);
+    });
+  }
+
+  async function apiFetch(path, opts) {
+    const o = Object.assign({ method: "GET", headers: {} }, opts || {});
+    if (state.token) o.headers["X-Auth-Token"] = state.token;
+    const url = state.serverUrl.replace(/\/+$/, "") + path;
+    const res = await fetch(url, o);
+    if (res.status === 401) {
+      logout(true);
+      throw new Error("Phiên đăng nhập hết hạn");
+    }
+    return res;
+  }
+
+  async function apiJson(path, body, method) {
+    const opts = { method: method || (body !== undefined ? "POST" : "GET"), headers: {} };
+    if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const res = await apiFetch(path, opts);
+    return await res.json();
+  }
+
+  // ==================== AUTH ====================
+  function renderQuickServerButtons() {
+    const row = $("quickServerBtns");
+    row.innerHTML = "";
+    const presets = [];
+    if (state.lanUrl) presets.push({ label: "Wi-Fi LAN", url: state.lanUrl });
+    if (state.tailscaleUrl) presets.push({ label: "4G Tailscale", url: state.tailscaleUrl });
+    presets.forEach((p) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "btn btn-secondary btn-sm";
+      b.textContent = p.label;
+      b.onclick = () => { $("loginServerUrl").value = p.url; };
+      row.appendChild(b);
+    });
+  }
+
+  async function doLogin() {
+    const rawUrl = $("loginServerUrl").value.trim().replace(/\/+$/, "");
+    const pin = $("loginPin").value.trim();
+    const errEl = $("loginError");
+    errEl.classList.add("hidden");
+
+    if (!rawUrl || !pin) {
+      errEl.textContent = "Vui lòng nhập đầy đủ địa chỉ Server và mã PIN.";
+      errEl.classList.remove("hidden");
+      return;
+    }
+
+    $("btnLogin").disabled = true;
+    $("btnLogin").textContent = "Đang kết nối...";
+    try {
+      const res = await fetch(rawUrl + "/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || "Đăng nhập thất bại");
+      }
+
+      state.serverUrl = rawUrl;
+      state.token = data.token;
+      localStorage.setItem("cnc_server_url", state.serverUrl);
+      localStorage.setItem("cnc_token", state.token);
+
+      if (data.serverInfo) {
+        if (data.serverInfo.tailscaleIp && !state.tailscaleUrl) {
+          state.tailscaleUrl = "http://" + data.serverInfo.tailscaleIp + ":" + data.serverInfo.port;
+          localStorage.setItem("cnc_tailscale_url", state.tailscaleUrl);
+        }
+        if (data.serverInfo.ips && data.serverInfo.ips.length && !state.lanUrl) {
+          const lan = data.serverInfo.ips.find((ip) => !ip.startsWith("100.") && !ip.startsWith("192.168.3."));
+          if (lan) {
+            state.lanUrl = "http://" + lan + ":" + data.serverInfo.port;
+            localStorage.setItem("cnc_lan_url", state.lanUrl);
+          }
+        }
+        renderServerIpInfo(data.serverInfo);
+      }
+
+      syncNativeMonitor();
+      enterMainApp();
+    } catch (e) {
+      errEl.textContent = "Lỗi kết nối: " + (e.message || e);
+      errEl.classList.remove("hidden");
+    } finally {
+      $("btnLogin").disabled = false;
+      $("btnLogin").textContent = "Đăng nhập & Kết nối";
+    }
+  }
+
+  function logout(silent) {
+    stopPolling();
+    stopScreenStream();
+    state.token = "";
+    localStorage.removeItem("cnc_token");
+    $("mainApp").classList.add("hidden");
+    $("loginScreen").classList.remove("hidden");
+    $("loginServerUrl").value = state.serverUrl;
+    renderQuickServerButtons();
+    if (isAndroid && window.AndroidBridge.stopMonitor) {
+      try { window.AndroidBridge.stopMonitor(); } catch (_) {}
+    }
+    if (!silent) showToast("Đã đăng xuất");
+  }
+
+  function syncNativeMonitor() {
+    if (isAndroid && window.AndroidBridge.configureMonitor) {
+      try {
+        window.AndroidBridge.configureMonitor(state.serverUrl, state.token);
+      } catch (_) {}
+    }
+  }
+
+  function enterMainApp() {
+    $("loginScreen").classList.add("hidden");
+    $("mainApp").classList.remove("hidden");
+    $("lblAppVersion").textContent = "v" + getInstalledVersion();
+    $("lblPlatformTag").textContent = isAndroid ? "Android APK" : "Trình duyệt Web";
+    $("cfgConfirmStart").checked = state.confirmStart;
+    $("cfgLanUrl").value = state.lanUrl;
+    $("cfgTailscaleUrl").value = state.tailscaleUrl;
+    startPolling();
+    loadSettings();
+    loadAlerts(true);
+  }
+
+  function getInstalledVersion() {
+    try {
+      if (isAndroid && window.AndroidBridge.getAppVersion) {
+        return window.AndroidBridge.getAppVersion() || APP_VERSION;
+      }
+    } catch (_) {}
+    return APP_VERSION;
+  }
+
+  // ==================== TELEMETRY & ALERTS ====================
+  function startPolling() {
+    stopPolling();
+    pollStatus();
+    state.statusTimer = setInterval(pollStatus, 450);
+    state.alertsTimer = setInterval(() => loadAlerts(false), 2500);
+  }
+
+  function stopPolling() {
+    if (state.statusTimer) clearInterval(state.statusTimer);
+    if (state.alertsTimer) clearInterval(state.alertsTimer);
+    state.statusTimer = null;
+    state.alertsTimer = null;
+  }
+
+  async function pollStatus() {
+    if (!state.token) return;
+    try {
+      const data = await apiJson("/api/status");
+      const t = data.telemetry;
+      if (!t) return;
+
+      $("valX").textContent = Number(t.x || 0).toFixed(3);
+      $("valY").textContent = Number(t.y || 0).toFixed(3);
+      $("valZ").textContent = Number(t.z || 0).toFixed(3);
+      $("valF").textContent = Number(t.f || 0).toFixed(3);
+      $("valFile").textContent = t.currentFile || "--";
+      $("valPower").textContent = t.power || 0;
+      $("valHeight").textContent = Number(t.setCutHeight || 0).toFixed(1) + "/" + Number(t.actualCutHeight || 0).toFixed(1);
+      $("valFinish").textContent = t.finishCount || 0;
+      $("valSpeed").textContent = Number(t.speed || 0).toFixed(1);
+
+      $("detProgress").textContent = Number(t.progress || 0).toFixed(1) + "%";
+      $("detProcTime").textContent = Number(t.procTime || 0).toFixed(1) + "s";
+      $("detFreq").textContent = t.freq || 0;
+      $("detDuty").textContent = t.duty || 0;
+      $("detFeed").textContent = (t.feedOverride || 0) + "%";
+      $("detCounts").textContent = (t.planCount || 0) + " / " + (t.finishCount || 0);
+
+      $("stateText").textContent = t.stateName || "--";
+      $("modeBadge").textContent = t.modeName || "--";
+
+      const dot = $("stateDot");
+      dot.className = "dot " + (
+        !t.modbusOnline ? "dot-gray" :
+        (t.hasAlarm || t.state === 3 || t.state === 6) ? "dot-red" :
+        t.state === 2 ? "dot-blue" :
+        t.state === 5 ? "dot-amber" : "dot-green"
+      );
+
+      // Alarm banner
+      if (t.alarms && t.alarms.length > 0) {
+        $("alarmBannerMsg").textContent = t.alarms.map((a) => `[#${a.id}] ${a.vi || a.en}`).join(" • ");
+        $("alarmBanner").classList.remove("hidden");
+      } else {
+        $("alarmBanner").classList.add("hidden");
+      }
+
+      // Admin warning for Live Screen mouse
+      if (data.isAdmin === false) $("adminWarning").classList.remove("hidden");
+      else $("adminWarning").classList.add("hidden");
+
+      // Sync toggle button states from server bitmask
+      if (data.keysState && data.keysState.length === 32) {
+        [19, 23, 27, 31].forEach((idx) => {
+          state.toggleStates[idx] = data.keysState[idx] === "1";
+        });
+        updateToggleUI();
+      }
+    } catch (_) {
+      $("stateDot").className = "dot dot-gray";
+      $("stateText").textContent = "Mất kết nối Server";
+    }
+  }
+
+  function updateToggleUI() {
+    $("btnToggleLow").classList.toggle("active", !!state.toggleStates[23]);
+    $("btnToggleHigh").classList.toggle("active", !!state.toggleStates[27]);
+    $("btnToggleStep").classList.toggle("active", !!state.toggleStates[31]);
+    $("btnToggleFn").classList.toggle("active", !!state.toggleStates[19]);
+  }
+
+  async function loadAlerts(initial) {
+    if (!state.token) return;
+    try {
+      const data = await apiJson("/api/alerts?since=0");
+      if (!data.ok) return;
+      const alerts = data.alerts || [];
+      renderAlerts(alerts);
+
+      if (alerts.length > 0) {
+        const newestId = alerts[alerts.length - 1].id;
+        if (!initial && newestId > state.lastAlertId) {
+          const newOnes = alerts.filter((a) => a.id > state.lastAlertId);
+          if (state.activeTab !== "alerts") {
+            state.unreadAlerts += newOnes.length;
+            updateAlertBadge();
+          }
+          const latest = newOnes[newOnes.length - 1];
+          showToast(latest.title);
+          haptic(120);
+        }
+        state.lastAlertId = newestId;
+        localStorage.setItem("cnc_last_alert_id", String(newestId));
+      }
+    } catch (_) {}
+  }
+
+  function renderAlerts(alerts) {
+    const list = $("alertList");
+    if (!alerts.length) {
+      list.innerHTML = '<div class="info-note">Chưa có cảnh báo hay sự kiện nào.</div>';
+      return;
+    }
+    list.innerHTML = "";
+    alerts.slice().reverse().forEach((a) => {
+      const div = document.createElement("div");
+      div.className = "alert-card " + (a.level || "info");
+      div.innerHTML =
+        '<div class="alert-head"><span>' + escapeHtml(a.title) + '</span><span class="alert-time">' + escapeHtml(a.time) + '</span></div>' +
+        '<div class="alert-msg">' + escapeHtml(a.message) + '</div>';
+      list.appendChild(div);
+    });
+  }
+
+  function updateAlertBadge() {
+    const b = $("alertBadge");
+    if (state.unreadAlerts > 0) {
+      b.textContent = state.unreadAlerts > 99 ? "99+" : String(state.unreadAlerts);
+      b.classList.remove("hidden");
+    } else {
+      b.classList.add("hidden");
+    }
+  }
+
+  async function loadLogs() {
+    $("logViewer").textContent = "Đang tải nhật ký...";
+    try {
+      const data = await apiJson("/api/logs?lines=100");
+      $("logViewer").textContent = (data.lines || []).join("\n") || "(Trống)";
+    } catch (e) {
+      $("logViewer").textContent = "Lỗi tải log: " + e.message;
+    }
+  }
+
+  // ==================== WIRELESS KEY CONTROL ====================
+  async function tapKey(idx, confirmKind) {
+    if (confirmKind === "start" && state.confirmStart) {
+      const ok = await showConfirm("Xác nhận Bắt đầu cắt (Start)", "Bạn chắc chắn đã kiểm tra bàn cắt và an toàn để cho máy CNC chạy?");
+      if (!ok) return;
+    }
+    haptic(30);
+    try {
+      const res = await apiJson("/api/key/tap", { keyIndex: idx, durationMs: 150 });
+      if (!res.ok) showToast("Không gửi được lệnh tới 2DCutAhead (cổng 7788)");
+    } catch (e) {
+      showToast("Lỗi gửi lệnh: " + e.message);
+    }
+  }
+
+  async function toggleKey(idx) {
+    haptic(20);
+    const next = !state.toggleStates[idx];
+    try {
+      const res = await apiJson("/api/key/toggle", { keyIndex: idx, pressed: next });
+      if (res.ok) {
+        state.toggleStates[idx] = next;
+        if (next && idx === 23) state.toggleStates[27] = false;
+        if (next && idx === 27) state.toggleStates[23] = false;
+        updateToggleUI();
+      }
+    } catch (e) {
+      showToast("Lỗi chuyển chế độ: " + e.message);
+    }
+  }
+
+  async function startHold(idx, el) {
+    if (state.holdingKey === idx) return;
+    await stopHold();
+    state.holdingKey = idx;
+    if (el) el.classList.add("holding");
+    haptic(25);
+    try {
+      await apiJson("/api/key/hold", { keyIndex: idx, pressed: true });
+      state.holdPingTimer = setInterval(() => {
+        if (state.holdingKey !== null) {
+          apiJson("/api/key/ping", {}).catch(() => {});
+        }
+      }, 250);
+    } catch (_) {
+      stopHold();
+    }
+  }
+
+  async function stopHold() {
+    if (state.holdPingTimer) {
+      clearInterval(state.holdPingTimer);
+      state.holdPingTimer = null;
+    }
+    document.querySelectorAll(".holding").forEach((el) => el.classList.remove("holding"));
+    if (state.holdingKey === null) return;
+    const prev = state.holdingKey;
+    state.holdingKey = null;
+    try {
+      await apiJson("/api/key/hold", { keyIndex: prev, pressed: false });
+    } catch (_) {}
+  }
+
+  async function releaseAllKeys() {
+    await stopHold();
+    haptic(50);
+    try {
+      await apiJson("/api/key/release-all", {});
+      showToast("Đã nhả toàn bộ phím an toàn");
+    } catch (_) {}
+  }
+
+  // ==================== LIVE SCREEN & REMOTE MOUSE ====================
+  function startScreenStream() {
+    if (state.screenStreaming) return;
+    state.screenStreaming = true;
+    $("btnScreenToggle").textContent = "⏹ Dừng xem";
+    $("btnScreenToggle").className = "btn btn-danger btn-sm";
+    $("screenPlaceholder").classList.add("hidden");
+    $("screenImg").style.display = "block";
+    fetchNextFrame();
+  }
+
+  function stopScreenStream() {
+    state.screenStreaming = false;
+    if (state.screenTimer) clearTimeout(state.screenTimer);
+    state.screenTimer = null;
+    if ($("btnScreenToggle")) {
+      $("btnScreenToggle").textContent = "▶ Bật xem màn hình";
+      $("btnScreenToggle").className = "btn btn-primary btn-sm";
+    }
+  }
+
+  let _lastBlobUrl = null;
+  async function fetchNextFrame() {
+    if (!state.screenStreaming || state.activeTab !== "screen") return;
+    const startMs = Date.now();
+    const parts = ($("selScreenQuality").value || "55|0.75").split("|");
+    const q = parts[0];
+    const scale = parts[1];
+    const fps = Math.max(1, Number($("selScreenFps").value || "4"));
+
+    try {
+      const res = await apiFetch(`/api/screen.jpg?q=${q}&scale=${scale}&t=${startMs}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      $("screenImg").src = url;
+      if (_lastBlobUrl) URL.revokeObjectURL(_lastBlobUrl);
+      _lastBlobUrl = url;
+    } catch (_) {}
+
+    if (state.screenStreaming && state.activeTab === "screen") {
+      const elapsed = Date.now() - startMs;
+      const delay = Math.max(80, Math.round(1000 / fps) - elapsed);
+      state.screenTimer = setTimeout(fetchNextFrame, delay);
+    }
+  }
+
+  function getNormCoords(evt) {
+    const img = $("screenImg");
+    const rect = img.getBoundingClientRect();
+    const nx = Math.max(0, Math.min(1, (evt.clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (evt.clientY - rect.top) / rect.height));
+    return { nx, ny, px: evt.clientX - rect.left, py: evt.clientY - rect.top };
+  }
+
+  function showRipple(px, py) {
+    const r = $("touchRipple");
+    r.style.left = px + "px";
+    r.style.top = py + "px";
+    r.classList.remove("hidden");
+    setTimeout(() => r.classList.add("hidden"), 250);
+  }
+
+  async function sendMouse(action, nx, ny, delta) {
+    try {
+      await apiJson("/api/mouse", { action, nx, ny, delta: delta || 0, window: false });
+    } catch (_) {}
+  }
+
+  // ==================== FILE MANAGER (E:\ban ve) ====================
+  async function loadFiles(subdir) {
+    if (subdir !== undefined) state.currentSubdir = subdir;
+    try {
+      const q = encodeURIComponent(state.currentSubdir || "");
+      const data = await apiJson("/api/files?subdir=" + q);
+      if (!data.ok) { showToast(data.error || "Không đọc được thư mục"); return; }
+      $("lblFileRoot").textContent = data.rootDir || "E:\\ban ve";
+      state.filesCache = data.items || [];
+      renderBreadcrumb();
+      renderFileList();
+    } catch (e) {
+      showToast("Lỗi tải danh sách file: " + e.message);
+    }
+  }
+
+  function renderBreadcrumb() {
+    const el = $("fileBreadcrumb");
+    el.innerHTML = "";
+    const rootBtn = document.createElement("button");
+    rootBtn.className = "crumb-btn";
+    rootBtn.textContent = "🏠 Gốc";
+    rootBtn.onclick = () => loadFiles("");
+    el.appendChild(rootBtn);
+
+    if (!state.currentSubdir) return;
+    const parts = state.currentSubdir.split("/").filter(Boolean);
+    let acc = "";
+    parts.forEach((p) => {
+      acc = acc ? acc + "/" + p : p;
+      const target = acc;
+      const b = document.createElement("button");
+      b.className = "crumb-btn";
+      b.textContent = "/ " + p;
+      b.onclick = () => loadFiles(target);
+      el.appendChild(b);
+    });
+  }
+
+  function renderFileList() {
+    const el = $("fileList");
+    const term = ($("inpFileSearch").value || "").trim().toLowerCase();
+    const items = state.filesCache.filter((it) => !term || it.name.toLowerCase().includes(term));
+
+    if (!items.length) {
+      el.innerHTML = '<div class="info-note">Không có file nào trong thư mục này.</div>';
+      return;
+    }
+
+    el.innerHTML = "";
+    items.forEach((it) => {
+      const row = document.createElement("div");
+      row.className = "file-row";
+
+      const info = document.createElement("div");
+      info.className = "file-info";
+      info.innerHTML =
+        '<div class="file-name">' + (it.isDir ? "📁 " : "📐 ") + escapeHtml(it.name) + '</div>' +
+        '<div class="file-meta">' + (it.isDir ? "Thư mục" : formatBytes(it.size)) + " • " + escapeHtml(it.modified) + '</div>';
+
+      if (it.isDir) {
+        info.onclick = () => loadFiles(it.relPath);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "file-actions";
+
+      if (!it.isDir) {
+        const btnCopy = document.createElement("button");
+        btnCopy.className = "btn btn-secondary btn-sm";
+        btnCopy.textContent = "📋 Copy đường dẫn";
+        btnCopy.onclick = async () => {
+          const r = await apiJson("/api/files/copy-path", { path: it.relPath });
+          if (r.ok) showToast("Đã copy đường dẫn vào PC! Qua tab Màn hình bấm Ctrl+O -> Ctrl+V");
+        };
+        actions.appendChild(btnCopy);
+      }
+
+      const btnDel = document.createElement("button");
+      btnDel.className = "btn btn-danger btn-sm";
+      btnDel.textContent = "🗑";
+      btnDel.onclick = async () => {
+        const ok = await showConfirm("Xóa tệp", "Bạn có chắc muốn xóa \"" + it.name + "\"?");
+        if (!ok) return;
+        const res = await apiFetch("/api/files?path=" + encodeURIComponent(it.relPath), { method: "DELETE" });
+        const d = await res.json();
+        if (d.ok) { showToast("Đã xóa " + it.name); loadFiles(); }
+      };
+      actions.appendChild(btnDel);
+
+      row.appendChild(info);
+      row.appendChild(actions);
+      el.appendChild(row);
+    });
+  }
+
+  async function uploadSelectedFiles(fileList) {
+    if (!fileList || !fileList.length) return;
+    const st = $("uploadStatus");
+    st.classList.remove("hidden");
+    let okCount = 0;
+
+    for (let i = 0; i < fileList.length; i++) {
+      const f = fileList[i];
+      st.textContent = `Đang tải (${i + 1}/${fileList.length}): ${f.name}...`;
+      try {
+        const url = `/api/files/upload?name=${encodeURIComponent(f.name)}&subdir=${encodeURIComponent(state.currentSubdir || "")}`;
+        const res = await apiFetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/octet-stream", "X-File-Name": encodeURIComponent(f.name) },
+          body: f
+        });
+        const data = await res.json();
+        if (data.ok) okCount++;
+        else showToast("Lỗi tải " + f.name + ": " + (data.error || ""));
+      } catch (e) {
+        showToast("Lỗi tải " + f.name + ": " + e.message);
+      }
+    }
+
+    st.textContent = `✅ Đã tải lên thành công ${okCount}/${fileList.length} bản vẽ!`;
+    $("fileInput").value = "";
+    loadFiles();
+    setTimeout(() => st.classList.add("hidden"), 4000);
+  }
+
+  // ==================== SETTINGS & GITHUB UPDATE ====================
+  async function loadSettings() {
+    try {
+      const [sRes, iRes] = await Promise.all([apiJson("/api/settings"), apiJson("/api/server-info")]);
+      if (sRes.ok && sRes.settings) {
+        const s = sRes.settings;
+        $("cfgUploadDir").value = s.uploadDir || "E:\\ban ve";
+        $("cfgTgEnabled").checked = !!s.telegramEnabled;
+        $("cfgTgToken").value = s.telegramBotToken || "";
+        $("cfgTgChatId").value = s.telegramChatId || "";
+        $("cfgGithubRepo").value = s.githubRepo || localStorage.getItem("cnc_github_repo") || "";
+      }
+      if (iRes) renderServerIpInfo(iRes);
+    } catch (_) {}
+  }
+
+  function renderServerIpInfo(info) {
+    const ips = (info.ips || []).map((ip) => `http://${ip}:${info.port}`).join(" | ");
+    $("serverIpInfo").innerHTML =
+      `Server v${escapeHtml(info.version || "1.0.0")} • Quyền Admin: <strong>${info.isAdmin ? "Có" : "Không"}</strong><br>` +
+      `IP máy CNC: <code>${escapeHtml(ips || "--")}</code>` +
+      (info.tailscaleIp ? `<br>Tailscale 4G: <code>http://${escapeHtml(info.tailscaleIp)}:${info.port}</code>` : "<br>Tailscale: chưa kết nối");
+  }
+
+  async function saveSettings() {
+    const repo = $("cfgGithubRepo").value.trim();
+    localStorage.setItem("cnc_github_repo", repo);
+    state.lanUrl = $("cfgLanUrl").value.trim().replace(/\/+$/, "");
+    state.tailscaleUrl = $("cfgTailscaleUrl").value.trim().replace(/\/+$/, "");
+    localStorage.setItem("cnc_lan_url", state.lanUrl);
+    localStorage.setItem("cnc_tailscale_url", state.tailscaleUrl);
+
+    const payload = {
+      uploadDir: $("cfgUploadDir").value.trim(),
+      telegramEnabled: $("cfgTgEnabled").checked,
+      telegramBotToken: $("cfgTgToken").value.trim(),
+      telegramChatId: $("cfgTgChatId").value.trim(),
+      githubRepo: repo
+    };
+    const np = $("cfgNewPin").value.trim();
+    if (np.length >= 4) payload.newPin = np;
+
+    try {
+      const r = await apiJson("/api/settings", payload);
+      if (r.ok) {
+        $("cfgNewPin").value = "";
+        $("settingsStatus").textContent = "✅ Đã lưu cài đặt thành công!";
+        showToast("Đã lưu cài đặt");
+      }
+    } catch (e) {
+      $("settingsStatus").textContent = "❌ Lỗi lưu cài đặt: " + e.message;
+    }
+  }
+
+  async function testTelegram() {
+    $("settingsStatus").textContent = "Đang gửi tin nhắn thử tới Telegram...";
+    try {
+      const r = await apiJson("/api/telegram/test", {
+        telegramBotToken: $("cfgTgToken").value.trim(),
+        telegramChatId: $("cfgTgChatId").value.trim()
+      });
+      $("settingsStatus").textContent = r.ok ? "✅ Gửi Telegram thành công! Hãy kiểm tra điện thoại." : ("❌ Thất bại: " + (r.detail || r.error));
+    } catch (e) {
+      $("settingsStatus").textContent = "❌ Lỗi: " + e.message;
+    }
+  }
+
+  async function checkGithubUpdate() {
+    const repo = $("cfgGithubRepo").value.trim() || localStorage.getItem("cnc_github_repo") || "";
+    const box = $("updateBox");
+    box.classList.remove("hidden");
+    if (!repo || !repo.includes("/")) {
+      box.innerHTML = '⚠️ Vui lòng nhập tên kho GitHub (dạng <code>username/ten-repo</code>) và bấm Lưu cài đặt trước.';
+      return;
+    }
+    localStorage.setItem("cnc_github_repo", repo);
+    box.innerHTML = "⏳ Đang kiểm tra bản mới trên GitHub...";
+
+    try {
+      const res = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+        headers: { "Accept": "application/vnd.github+json" }
+      });
+      if (!res.ok) throw new Error("Không tìm thấy bản phát hành (Release) trên kho " + repo);
+      const rel = await res.json();
+      const latestTag = (rel.tag_name || "").replace(/^v/i, "");
+      const currentVer = getInstalledVersion().replace(/^v/i, "");
+      const apkAsset = (rel.assets || []).find((a) => a.name && a.name.toLowerCase().endsWith(".apk"));
+
+      if (!apkAsset) {
+        box.innerHTML = `Tìm thấy bản <strong>v${escapeHtml(latestTag)}</strong> nhưng chưa có file .apk đính kèm.`;
+        return;
+      }
+
+      const isNewer = compareVersions(latestTag, currentVer) > 0;
+      box.innerHTML =
+        `<div>Phiên bản mới nhất: <strong>v${escapeHtml(latestTag)}</strong> (Hiện tại: v${escapeHtml(currentVer)})</div>` +
+        `<div class="info-note">${escapeHtml(rel.name || "")} ${escapeHtml((rel.body || "").slice(0, 180))}</div>` +
+        `<div class="btn-row"><button id="btnDoApkUpdate" class="btn btn-primary btn-sm">${isNewer ? "⬇ Tải & Cập nhật ngay" : "⬇ Tải lại bản này"}</button></div>` +
+        `<div id="apkDownloadProg" class="info-note"></div>`;
+
+      $("btnDoApkUpdate").onclick = () => {
+        if (isAndroid && window.AndroidBridge.downloadAndInstallApk) {
+          $("apkDownloadProg").textContent = "⏳ Đang tải file cập nhật APK...";
+          window.AndroidBridge.downloadAndInstallApk(apkAsset.browser_download_url, apkAsset.name);
+        } else {
+          window.open(apkAsset.browser_download_url, "_blank");
+        }
+      };
+    } catch (e) {
+      box.innerHTML = "❌ " + escapeHtml(e.message);
+    }
+  }
+
+  // Native Android download progress callback
+  window.onApkDownloadProgress = function (pct, msg) {
+    const el = $("apkDownloadProg");
+    if (el) el.textContent = msg ? msg : `⏳ Đang tải cập nhật: ${pct}%`;
+  };
+
+  function compareVersions(a, b) {
+    const pa = a.split(".").map((x) => parseInt(x, 10) || 0);
+    const pb = b.split(".").map((x) => parseInt(x, 10) || 0);
+    for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+      const diff = (pa[i] || 0) - (pb[i] || 0);
+      if (diff !== 0) return diff;
+    }
+    return 0;
+  }
+
+  function escapeHtml(s) {
+    return String(s || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function formatBytes(b) {
+    if (b < 1024) return b + " B";
+    if (b < 1024 * 1024) return (b / 1024).toFixed(1) + " KB";
+    return (b / (1024 * 1024)).toFixed(2) + " MB";
+  }
+
+  // ==================== WIRE EVENTS ====================
+  function initEvents() {
+    $("btnLogin").onclick = doLogin;
+    $("loginPin").addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); });
+
+    // Top bar actions
+    $("btnQuickStop").onclick = () => tapKey(3);
+    $("btnBannerClearAlarm").onclick = () => tapKey(6);
+    $("btnReleaseAll").onclick = releaseAllKeys;
+
+    // One-shot tap buttons
+    document.querySelectorAll("[data-tap]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        tapKey(Number(btn.dataset.tap), btn.dataset.confirm);
+      });
+    });
+
+    // Toggle buttons (Low, High, Step, Fn)
+    document.querySelectorAll("[data-toggle]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        toggleKey(Number(btn.dataset.toggle));
+      });
+    });
+
+    // Hold buttons (Jog X/Y/Z, Forward, Lookback)
+    document.querySelectorAll("[data-hold]").forEach((btn) => {
+      const idx = Number(btn.dataset.hold);
+      btn.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+        startHold(idx, btn);
+      });
+      const endFn = (e) => {
+        e.preventDefault();
+        stopHold();
+      };
+      btn.addEventListener("pointerup", endFn);
+      btn.addEventListener("pointercancel", endFn);
+      btn.addEventListener("lostpointercapture", endFn);
+    });
+    window.addEventListener("blur", stopHold);
+    document.addEventListener("visibilitychange", () => { if (document.hidden) stopHold(); });
+
+    // Bottom Navigation
+    document.querySelectorAll(".nav-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.dataset.tab;
+        state.activeTab = tab;
+        document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b === btn));
+        document.querySelectorAll(".tab-page").forEach((p) => p.classList.toggle("active", p.id === "tab-" + tab));
+
+        if (tab === "files") loadFiles();
+        if (tab === "alerts") {
+          state.unreadAlerts = 0;
+          updateAlertBadge();
+          loadAlerts(true);
+        }
+        if (tab === "settings") loadSettings();
+        if (tab !== "screen") stopScreenStream();
+      });
+    });
+
+    // Live Screen
+    $("btnScreenToggle").onclick = () => {
+      if (state.screenStreaming) stopScreenStream();
+      else startScreenStream();
+    };
+    $("btnFocus2D").onclick = async () => {
+      await apiJson("/api/window/focus", {});
+      showToast("Đã đưa 2DCutAhead2.0 lên trước");
+    };
+    document.querySelectorAll("[data-mousemode]").forEach((chip) => {
+      chip.addEventListener("click", () => {
+        state.mouseMode = chip.dataset.mousemode;
+        document.querySelectorAll("[data-mousemode]").forEach((c) => c.classList.toggle("active", c === chip));
+      });
+    });
+
+    const img = $("screenImg");
+    img.addEventListener("pointerdown", (e) => {
+      if (state.mouseMode === "view") return;
+      e.preventDefault();
+      const c = getNormCoords(e);
+      showRipple(c.px, c.py);
+      haptic(15);
+      if (state.mouseMode === "drag") {
+        state.isDragging = true;
+        try { img.setPointerCapture(e.pointerId); } catch (_) {}
+        sendMouse("down", c.nx, c.ny);
+      } else {
+        sendMouse(state.mouseMode, c.nx, c.ny);
+      }
+    });
+    img.addEventListener("pointermove", (e) => {
+      if (!state.isDragging) return;
+      const c = getNormCoords(e);
+      sendMouse("move", c.nx, c.ny);
+    });
+    const endDrag = (e) => {
+      if (!state.isDragging) return;
+      state.isDragging = false;
+      const c = getNormCoords(e);
+      sendMouse("up", c.nx, c.ny);
+    };
+    img.addEventListener("pointerup", endDrag);
+    img.addEventListener("pointercancel", endDrag);
+
+    document.querySelectorAll("[data-hotkey]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        haptic(15);
+        await apiJson("/api/keyboard", { action: "shortcut", value: btn.dataset.hotkey });
+        showToast("Đã gửi " + btn.dataset.hotkey);
+      });
+    });
+    $("btnWheelUp").onclick = () => sendMouse("wheel", 0.5, 0.5, 120);
+    $("btnWheelDown").onclick = () => sendMouse("wheel", 0.5, 0.5, -120);
+    $("btnSendText").onclick = async () => {
+      const txt = $("inpRemoteText").value;
+      if (!txt) return;
+      await apiJson("/api/keyboard", { action: "text", value: txt });
+      $("inpRemoteText").value = "";
+      showToast("Đã gửi nội dung");
+    };
+
+    // Files
+    $("btnRefreshFiles").onclick = () => loadFiles();
+    $("btnPickUpload").onclick = () => $("fileInput").click();
+    $("fileInput").addEventListener("change", (e) => uploadSelectedFiles(e.target.files));
+    $("inpFileSearch").addEventListener("input", renderFileList);
+    $("btnNewFolder").onclick = async () => {
+      const name = prompt("Nhập tên thư mục mới:");
+      if (!name || !name.trim()) return;
+      const rel = state.currentSubdir ? (state.currentSubdir + "/" + name.trim()) : name.trim();
+      const r = await apiJson("/api/files/mkdir", { path: rel });
+      if (r.ok) { showToast("Đã tạo thư mục"); loadFiles(); }
+    };
+
+    // Alerts & Logs
+    $("btnClearAlerts").onclick = async () => {
+      await apiJson("/api/alerts/clear", {});
+      renderAlerts([]);
+      showToast("Đã xóa lịch sử thông báo");
+    };
+    $("btnRefreshLogs").onclick = loadLogs;
+
+    // Settings
+    $("cfgConfirmStart").addEventListener("change", () => {
+      state.confirmStart = $("cfgConfirmStart").checked;
+      localStorage.setItem("cnc_confirm_start", String(state.confirmStart));
+    });
+    $("btnSaveSettings").onclick = saveSettings;
+    $("btnTestTelegram").onclick = testTelegram;
+    $("btnCheckUpdate").onclick = checkGithubUpdate;
+    $("btnLogout").onclick = () => logout(false);
+    $("btnUseLan").onclick = () => switchServer($("cfgLanUrl").value.trim());
+    $("btnUseTailscale").onclick = () => switchServer($("cfgTailscaleUrl").value.trim());
+  }
+
+  function switchServer(newUrl) {
+    if (!newUrl) { showToast("Vui lòng nhập địa chỉ Server trước"); return; }
+    state.serverUrl = newUrl.replace(/\/+$/, "");
+    localStorage.setItem("cnc_server_url", state.serverUrl);
+    logout(true);
+    $("loginServerUrl").value = state.serverUrl;
+    showToast("Đã chuyển sang " + state.serverUrl + " — hãy bấm Đăng nhập");
+  }
+
+  // ==================== BOOT ====================
+  initEvents();
+  $("loginServerUrl").value = state.serverUrl;
+  renderQuickServerButtons();
+
+  if (state.token && state.serverUrl) {
+    // Verify saved session silently
+    apiJson("/api/status").then(() => {
+      syncNativeMonitor();
+      enterMainApp();
+    }).catch(() => {
+      logout(true);
+    });
+  }
+})();

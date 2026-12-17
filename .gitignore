@@ -1,0 +1,18 @@
+# Local secrets & machine-specific configs (NEVER commit to GitHub)
+server/config.json
+server/*.exe
+server/*.pdb
+android/app/cnc-remote.jks
+android/local.properties
+
+# Android & Gradle build outputs
+android/.gradle/
+android/build/
+android/app/build/
+android/app/src/main/assets/www/
+
+# Releases & runtime logs
+releases/
+usage_tracker/usage_log.csv
+usage_tracker/usage_summary.txt
+*.log

@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f1419" />
+  <title>2DCutAhead Remote</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- LOGIN SCREEN -->
+  <div id="loginScreen" class="login-screen">
+    <div class="login-card">
+      <div class="login-logo">⚡</div>
+      <h1>2DCutAhead Remote</h1>
+      <p class="subtitle">Điều khiển &amp; giám sát CNC Laser từ xa</p>
+
+      <div class="form-group">
+        <label>Địa chỉ máy tính CNC (LAN hoặc Tailscale 4G)</label>
+        <input id="loginServerUrl" type="url" placeholder="http://192.168.1.10:8899" autocomplete="off" />
+        <div id="quickServerBtns" class="quick-url-row"></div>
+      </div>
+
+      <div class="form-group">
+        <label>Mã PIN đăng nhập</label>
+        <input id="loginPin" type="password" inputmode="numeric" placeholder="Nhập mã PIN..." autocomplete="off" />
+      </div>
+
+      <div id="loginError" class="error-text hidden"></div>
+      <button id="btnLogin" class="btn btn-primary btn-lg btn-block">Đăng nhập &amp; Kết nối</button>
+    </div>
+  </div>
+
+  <!-- MAIN APP -->
+  <div id="mainApp" class="app-shell hidden">
+    <!-- TOP STATUS HEADER -->
+    <header class="top-bar">
+      <div class="top-row">
+        <div class="status-group">
+          <span id="stateDot" class="dot dot-gray"></span>
+          <span id="stateText" class="state-text">Đang kết nối...</span>
+          <span id="modeBadge" class="badge">--</span>
+        </div>
+        <div class="top-actions">
+          <button id="btnQuickStop" class="btn-top-stop" title="Dừng máy ngay">⏹ DỪNG</button>
+        </div>
+      </div>
+
+      <!-- ALARM BANNER -->
+      <div id="alarmBanner" class="alarm-banner hidden">
+        <div class="alarm-banner-text">
+          <strong>🚨 CẢNH BÁO:</strong> <span id="alarmBannerMsg"></span>
+        </div>
+        <button id="btnBannerClearAlarm" class="btn-clear-alm">Xóa lỗi</button>
+      </div>
+
+      <!-- COMPACT COORDINATES BAR -->
+      <div class="coord-grid">
+        <div class="coord-box"><span class="coord-lbl">X</span><span id="valX" class="coord-num">0.000</span></div>
+        <div class="coord-box"><span class="coord-lbl">Y</span><span id="valY" class="coord-num">0.000</span></div>
+        <div class="coord-box"><span class="coord-lbl">Z</span><span id="valZ" class="coord-num">0.000</span></div>
+        <div class="coord-box"><span class="coord-lbl">F</span><span id="valF" class="coord-num">0.000</span></div>
+      </div>
+
+      <div class="meta-strip">
+        <span>📄 <strong id="valFile">--</strong></span>
+        <span>⚡ <strong id="valPower">0</strong>%</span>
+        <span>📏 H: <strong id="valHeight">0.0/0.0</strong></span>
+        <span>🏁 <strong id="valFinish">0</strong></span>
+        <span>🚀 <strong id="valSpeed">0</strong></span>
+      </div>
+    </header>
+
+    <!-- TAB CONTENT AREA -->
+    <main class="tab-container">
+      <!-- TAB 1: CONTROL PENDANT -->
+      <section id="tab-control" class="tab-page active">
+        <!-- Main Run Controls -->
+        <div class="card">
+          <div class="card-title">Điều khiển chạy máy</div>
+          <div class="run-grid">
+            <button class="btn-cnc btn-start" data-tap="0" data-confirm="start">▶ Bắt đầu<small>Start</small></button>
+            <button class="btn-cnc btn-pause" data-tap="1">⏸ Tạm dừng<small>Pause</small></button>
+            <button class="btn-cnc btn-continue" data-tap="2">⏯ Tiếp tục<small>Continue</small></button>
+            <button class="btn-cnc btn-stop" data-tap="3">⏹ Dừng<small>Stop</small></button>
+          </div>
+        </div>
+
+        <!-- Jog & Z Controls -->
+        <div class="card">
+          <div class="card-header-row">
+            <span class="card-title">Di chuyển trục (Bấm giữ)</span>
+            <div class="speed-pills">
+              <button class="pill-btn" id="btnToggleLow" data-toggle="23">Chậm</button>
+              <button class="pill-btn" id="btnToggleHigh" data-toggle="27">Nhanh</button>
+              <button class="pill-btn" id="btnToggleStep" data-toggle="31">Bước</button>
+            </div>
+          </div>
+
+          <div class="jog-layout">
+            <div class="xy-pad">
+              <div></div>
+              <button class="btn-jog" data-hold="21">▲<small>Y+</small></button>
+              <div></div>
+              <button class="btn-jog" data-hold="24">◀<small>X-</small></button>
+              <button class="btn-jog btn-zero" data-tap="25">⌖<small>Gốc phôi</small></button>
+              <button class="btn-jog" data-hold="26">▶<small>X+</small></button>
+              <div></div>
+              <button class="btn-jog" data-hold="29">▼<small>Y-</small></button>
+              <div></div>
+            </div>
+
+            <div class="z-pad">
+              <button class="btn-jog btn-z" data-hold="22">Z+<small>Nâng đầu</small></button>
+              <button class="btn-jog btn-z" data-hold="30">Z-<small>Hạ đầu</small></button>
+              <button class="btn-jog btn-release" id="btnReleaseAll">🔓<small>Nhả phím</small></button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Most Used Workshop Functions -->
+        <div class="card">
+          <div class="card-title">Chức năng xưởng hay dùng</div>
+          <div class="func-grid">
+            <button class="btn-func btn-warn" data-tap="6">🔔 Xóa lỗi<small>Clear ALM</small></button>
+            <button class="btn-func btn-accent" data-tap="15">🚪 Cửa quang<small>Shutter K4</small></button>
+            <button class="btn-func" data-tap="16">📐 Tìm cạnh<small>Find Edge</small></button>
+            <button class="btn-func" data-tap="28">⬜ Chạy viền<small>Run Frame</small></button>
+            <button class="btn-func" data-tap="18">🎯 Cân chỉnh<small>Calibrate</small></button>
+            <button class="btn-func" data-tap="20">👻 Chạy khô<small>Virtual Run</small></button>
+            <button class="btn-func" data-tap="4">💨 Thổi khí<small>Blow Gas</small></button>
+            <button class="btn-func" data-tap="5">↕ Theo dõi<small>Follow</small></button>
+            <button class="btn-func" data-tap="7">🔴 Đèn đỏ<small>Red Light</small></button>
+            <button class="btn-func" data-tap="11">✦ Bắn điểm<small>Laser Dot</small></button>
+            <button class="btn-func" data-hold="10">⏩ Tiến<small>Forward (giữ)</small></button>
+            <button class="btn-func" data-hold="9">⏪ Lùi<small>Lookback (giữ)</small></button>
+            <button class="btn-func" data-tap="8">📍 Điểm dừng<small>Breakpoint</small></button>
+            <button class="btn-func" data-tap="17">🔄 Đổi bàn<small>Switch Table</small></button>
+            <button class="btn-func" data-toggle="19" id="btnToggleFn">⚙ Fn<small>Tổ hợp</small></button>
+            <button class="btn-func" data-tap="12">K1<small>Tùy biến</small></button>
+            <button class="btn-func" data-tap="13">K2<small>Tùy biến</small></button>
+            <button class="btn-func" data-tap="14">K3<small>Tùy biến</small></button>
+          </div>
+        </div>
+
+        <!-- Detailed Telemetry Card -->
+        <div class="card">
+          <div class="card-title">Thông số gia công chi tiết</div>
+          <div class="stats-grid">
+            <div class="stat-item"><span>Tiến độ</span><strong id="detProgress">0%</strong></div>
+            <div class="stat-item"><span>Thời gian cắt</span><strong id="detProcTime">0s</strong></div>
+            <div class="stat-item"><span>Tần số (Hz)</span><strong id="detFreq">0</strong></div>
+            <div class="stat-item"><span>Duty (%)</span><strong id="detDuty">0</strong></div>
+            <div class="stat-item"><span>Feed Override</span><strong id="detFeed">100%</strong></div>
+            <div class="stat-item"><span>Kế hoạch / Xong</span><strong id="detCounts">0 / 0</strong></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: LIVE SCREEN & REMOTE MOUSE -->
+      <section id="tab-screen" class="tab-page">
+        <div class="card screen-toolbar">
+          <div class="toolbar-row">
+            <button id="btnScreenToggle" class="btn btn-primary btn-sm">▶ Bật xem màn hình</button>
+            <select id="selScreenQuality" class="select-sm">
+              <option value="35|0.55">4G Tiết kiệm</option>
+              <option value="55|0.75" selected>4G Cân bằng</option>
+              <option value="78|1.0">Wi-Fi Rõ nét</option>
+            </select>
+            <select id="selScreenFps" class="select-sm">
+              <option value="1">1 FPS</option>
+              <option value="2">2 FPS</option>
+              <option value="4" selected>4 FPS</option>
+              <option value="6">6 FPS</option>
+            </select>
+            <button id="btnFocus2D" class="btn btn-secondary btn-sm">📌 Hiện 2DCut</button>
+          </div>
+
+          <div class="toolbar-row">
+            <span class="mini-lbl">Chạm:</span>
+            <button class="mode-chip active" data-mousemode="view">👁 Chỉ xem</button>
+            <button class="mode-chip" data-mousemode="click">👆 Click</button>
+            <button class="mode-chip" data-mousemode="dblclick">👆👆 Đúp</button>
+            <button class="mode-chip" data-mousemode="rightclick">🖱 Phải</button>
+            <button class="mode-chip" data-mousemode="drag">✋ Kéo</button>
+          </div>
+        </div>
+
+        <div id="adminWarning" class="warn-box hidden">
+          ⚠️ Server chưa chạy quyền Administrator — có thể chỉ xem mà chưa click được vào cửa sổ 2DCutAhead2.0. Hãy chạy <code>Start_Server.bat</code> để tự động cấp quyền Admin.
+        </div>
+
+        <div class="screen-stage" id="screenStage">
+          <img id="screenImg" alt="Màn hình 2DCutAhead2.0" draggable="false" />
+          <div id="screenPlaceholder" class="screen-placeholder">
+            Bấm <strong>"▶ Bật xem màn hình"</strong> để theo dõi trực tiếp 2DCutAhead2.0
+          </div>
+          <div id="touchRipple" class="touch-ripple hidden"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Phím tắt &amp; Cuộn nhanh</div>
+          <div class="hotkey-row">
+            <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+O">📂 Mở (Ctrl+O)</button>
+            <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+V">📋 Dán (Ctrl+V)</button>
+            <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+Z">↩ Hoàn tác</button>
+            <button class="btn btn-secondary btn-sm" data-hotkey="ENTER">↵ Enter</button>
+            <button class="btn btn-secondary btn-sm" data-hotkey="ESC">Esc</button>
+            <button class="btn btn-secondary btn-sm" data-hotkey="DELETE">🗑 Xóa</button>
+            <button class="btn btn-secondary btn-sm" id="btnWheelUp">🔍 Zoom +</button>
+            <button class="btn btn-secondary btn-sm" id="btnWheelDown">🔍 Zoom -</button>
+          </div>
+          <div class="text-send-row">
+            <input id="inpRemoteText" type="text" placeholder="Gõ chữ hoặc góc xoay rồi bấm Gửi..." />
+            <button id="btnSendText" class="btn btn-primary btn-sm">Gửi phím</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: FILES (E:\ban ve) -->
+      <section id="tab-files" class="tab-page">
+        <div class="card">
+          <div class="card-header-row">
+            <span class="card-title">Thư mục bản vẽ: <code id="lblFileRoot">E:\ban ve</code></span>
+            <button id="btnRefreshFiles" class="btn btn-secondary btn-sm">↻ Tải lại</button>
+          </div>
+
+          <div class="upload-box">
+            <input id="fileInput" type="file" multiple accept=".dxf,.nc,.nsp,.txt,.lxd,.plt,.ngc,.dwg,*/*" class="hidden" />
+            <button id="btnPickUpload" class="btn btn-primary btn-block">⬆ Chọn &amp; Tải bản vẽ lên máy CNC</button>
+            <div id="uploadStatus" class="upload-status hidden"></div>
+          </div>
+
+          <div class="file-controls">
+            <div id="fileBreadcrumb" class="breadcrumb"></div>
+            <div class="file-search-row">
+              <input id="inpFileSearch" type="text" placeholder="Tìm nhanh tên file..." />
+              <button id="btnNewFolder" class="btn btn-secondary btn-sm">+ Thư mục</button>
+            </div>
+          </div>
+
+          <div id="fileList" class="file-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: ALERTS & LOGS -->
+      <section id="tab-alerts" class="tab-page">
+        <div class="card">
+          <div class="card-header-row">
+            <span class="card-title">Cảnh báo &amp; Sự kiện máy CNC</span>
+            <button id="btnClearAlerts" class="btn btn-secondary btn-sm">Xóa lịch sử</button>
+          </div>
+          <div id="alertList" class="alert-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header-row">
+            <span class="card-title">Nhật ký 2DCutAhead (AheadLog)</span>
+            <button id="btnRefreshLogs" class="btn btn-secondary btn-sm">↻ Tải log</button>
+          </div>
+          <pre id="logViewer" class="log-viewer">Bấm "Tải log" để xem nhật ký mới nhất...</pre>
+        </div>
+      </section>
+
+      <!-- TAB 5: SETTINGS & GITHUB UPDATE -->
+      <section id="tab-settings" class="tab-page">
+        <!-- Connection Profiles -->
+        <div class="card">
+          <div class="card-title">Kết nối LAN &amp; 4G (Tailscale)</div>
+          <div class="form-group">
+            <label>Địa chỉ Wi-Fi / LAN xưởng</label>
+            <input id="cfgLanUrl" type="url" placeholder="http://192.168.1.10:8899" />
+          </div>
+          <div class="form-group">
+            <label>Địa chỉ 4G Tailscale</label>
+            <input id="cfgTailscaleUrl" type="url" placeholder="http://100.x.y.z:8899" />
+          </div>
+          <div class="btn-row">
+            <button id="btnUseLan" class="btn btn-secondary btn-sm">Dùng Wi-Fi LAN</button>
+            <button id="btnUseTailscale" class="btn btn-primary btn-sm">Dùng 4G Tailscale</button>
+            <button id="btnLogout" class="btn btn-danger btn-sm">Đăng xuất</button>
+          </div>
+          <div id="serverIpInfo" class="info-note"></div>
+        </div>
+
+        <!-- Safety & PIN -->
+        <div class="card">
+          <div class="card-title">An toàn &amp; Bảo mật</div>
+          <label class="switch-row">
+            <span>Xác nhận 2 lần trước khi bấm Bắt đầu (Start)</span>
+            <input id="cfgConfirmStart" type="checkbox" checked />
+          </label>
+          <div class="form-group">
+            <label>Thư mục lưu bản vẽ trên PC</label>
+            <input id="cfgUploadDir" type="text" placeholder="E:\ban ve" />
+          </div>
+          <div class="form-group">
+            <label>Đổi mã PIN đăng nhập (để trống nếu giữ nguyên)</label>
+            <input id="cfgNewPin" type="password" inputmode="numeric" placeholder="Nhập PIN mới (tối thiểu 4 số)" />
+          </div>
+        </div>
+
+        <!-- Telegram Bot -->
+        <div class="card">
+          <div class="card-title">Thông báo dự phòng qua Telegram Bot</div>
+          <label class="switch-row">
+            <span>Bật gửi cảnh báo qua Telegram</span>
+            <input id="cfgTgEnabled" type="checkbox" />
+          </label>
+          <div class="form-group">
+            <label>Telegram Bot Token (từ @BotFather)</label>
+            <input id="cfgTgToken" type="text" placeholder="123456789:ABCdef..." autocomplete="off" />
+          </div>
+          <div class="form-group">
+            <label>Telegram Chat ID (từ @userinfobot)</label>
+            <input id="cfgTgChatId" type="text" placeholder="123456789" autocomplete="off" />
+          </div>
+          <div class="btn-row">
+            <button id="btnSaveSettings" class="btn btn-primary">💾 Lưu cài đặt</button>
+            <button id="btnTestTelegram" class="btn btn-secondary">✈ Gửi tin thử Telegram</button>
+          </div>
+          <div id="settingsStatus" class="info-note"></div>
+        </div>
+
+        <!-- GitHub Auto-Update -->
+        <div class="card">
+          <div class="card-title">Cập nhật App Android từ GitHub</div>
+          <div class="info-note">
+            Phiên bản hiện tại: <strong id="lblAppVersion">v1.0.0</strong>
+            <span id="lblPlatformTag" class="badge">Web</span>
+          </div>
+          <div class="form-group">
+            <label>Kho GitHub (dạng: username/ten-repo)</label>
+            <input id="cfgGithubRepo" type="text" placeholder="vd: nguyenvana/remote-2dcutahead" />
+          </div>
+          <div class="btn-row">
+            <button id="btnCheckUpdate" class="btn btn-primary">🔄 Kiểm tra &amp; Cập nhật App</button>
+          </div>
+          <div id="updateBox" class="update-box hidden"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- BOTTOM NAVIGATION -->
+    <nav class="bottom-nav">
+      <button class="nav-btn active" data-tab="control"><span>🎮</span><small>Điều khiển</small></button>
+      <button class="nav-btn" data-tab="screen"><span>🖥</span><small>Màn hình</small></button>
+      <button class="nav-btn" data-tab="files"><span>📁</span><small>Bản vẽ</small></button>
+      <button class="nav-btn" data-tab="alerts"><span>🔔</span><small>Thông báo</small><em id="alertBadge" class="nav-badge hidden">0</em></button>
+      <button class="nav-btn" data-tab="settings"><span>⚙</span><small>Cài đặt</small></button>
+    </nav>
+  </div>
+
+  <!-- TOAST -->
+  <div id="toast" class="toast hidden"></div>
+
+  <!-- CONFIRM MODAL -->
+  <div id="confirmModal" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3 id="confirmTitle">Xác nhận thao tác</h3>
+      <p id="confirmBody"></p>
+      <div class="modal-actions">
+        <button id="btnConfirmCancel" class="btn btn-secondary">Hủy</button>
+        <button id="btnConfirmOk" class="btn btn-primary">Đồng ý</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

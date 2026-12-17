@@ -1,0 +1,18 @@
+{
+  "port": 8899,
+  "pin": "123456",
+  "dogId": "00193A-993PLU-SE14",
+  "wirelessUrl": "http://127.0.0.1:7788",
+  "modbusHost": "127.0.0.1",
+  "modbusPort": 502,
+  "uploadDir": "E:\\ban ve",
+  "aheadLogPath": "C:\\RaytoolSoftware\\2DCutAhead2.0\\Logs\\AheadLog.txt",
+  "linuxWarningPath": "C:\\RaytoolSoftware\\2DCutAhead2.0\\System\\LinuxWarning.xml",
+  "telegramBotToken": "",
+  "telegramChatId": "",
+  "telegramEnabled": false,
+  "githubRepo": "OWNER/REPO",
+  "screenQuality": 55,
+  "screenScale": 0.75,
+  "screenFps": 4
+}
