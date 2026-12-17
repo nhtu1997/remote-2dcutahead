@@ -127,7 +127,7 @@ namespace CncRemoteServer
 
     class Program
     {
-        public const string SERVER_VERSION = "1.1.0";
+        public const string SERVER_VERSION = "1.1.1";
 
         static string BaseDir;
         static string WwwDir;
@@ -1793,6 +1793,7 @@ namespace CncRemoteServer
             res.Headers["Access-Control-Allow-Origin"] = "*";
             res.Headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS";
             res.Headers["Access-Control-Allow-Headers"] = "Content-Type, X-Auth-Token, X-File-Name";
+            res.Headers["Cross-Origin-Resource-Policy"] = "cross-origin";
         }
 
         static void WriteJson(HttpListenerResponse res, object obj)

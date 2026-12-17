@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "1.1.0";
+  const APP_VERSION = "1.1.1";
   const isAndroid = typeof window.AndroidBridge !== "undefined";
 
   const state = {
@@ -421,7 +421,14 @@
     } catch (_) {}
   }
 
-  // ==================== LIVE SCREEN 60FPS MJPEG (2DCutAhead2.0 ONLY) ====================
+  // ==================== LIVE SCREEN 60FPS MJPEG STREAM -> GPU CANVAS ====================
+  let screenAbortCtrl = null;
+  let screenFallbackTimer = null;
+  let screenDecoding = false;
+  let screenPendingJpeg = null;
+  let screenFrameCount = 0;
+  let screenFpsTimer = null;
+
   function buildMjpegUrl() {
     const parts = ($("selScreenQuality").value || "55|0.85").split("|");
     const q = parts[0];
@@ -431,23 +438,176 @@
     return `${base}/api/screen/mjpeg?q=${q}&scale=${scale}&fps=${fps}&window=1&token=${encodeURIComponent(state.token)}&t=${Date.now()}`;
   }
 
+  function renderJpegBytesToCanvas(jpegBytes) {
+    if (screenDecoding) {
+      screenPendingJpeg = jpegBytes;
+      return;
+    }
+    screenDecoding = true;
+    const blob = new Blob([jpegBytes], { type: "image/jpeg" });
+
+    const drawSource = (src, w, h, closeFn) => {
+      const canvas = $("screenCanvas");
+      if (canvas && state.screenStreaming) {
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(src, 0, 0, w, h);
+        screenFrameCount++;
+      }
+      if (closeFn) closeFn();
+      screenDecoding = false;
+      if (screenPendingJpeg && state.screenStreaming) {
+        const next = screenPendingJpeg;
+        screenPendingJpeg = null;
+        renderJpegBytesToCanvas(next);
+      }
+    };
+
+    if (typeof createImageBitmap === "function") {
+      createImageBitmap(blob).then((bmp) => {
+        drawSource(bmp, bmp.width, bmp.height, () => { try { bmp.close(); } catch (_) {} });
+      }).catch(() => {
+        screenDecoding = false;
+      });
+    } else {
+      const url = URL.createObjectURL(blob);
+      const tmp = new Image();
+      tmp.onload = () => drawSource(tmp, tmp.naturalWidth, tmp.naturalHeight, () => URL.revokeObjectURL(url));
+      tmp.onerror = () => { URL.revokeObjectURL(url); screenDecoding = false; };
+      tmp.src = url;
+    }
+  }
+
+  function appendBytes(a, b) {
+    if (!a || a.length === 0) return b;
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a, 0);
+    out.set(b, a.length);
+    return out;
+  }
+
+  function findHeaderEnd(buf) {
+    for (let i = 0; i <= buf.length - 4; i++) {
+      if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) return i;
+    }
+    return -1;
+  }
+
+  async function runMjpegFetchStream() {
+    screenAbortCtrl = new AbortController();
+    const signal = screenAbortCtrl.signal;
+    try {
+      const res = await fetch(buildMjpegUrl(), {
+        method: "GET",
+        headers: state.token ? { "X-Auth-Token": state.token } : {},
+        signal
+      });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      if (!res.body || !res.body.getReader) throw new Error("NO_STREAM");
+
+      const reader = res.body.getReader();
+      let buf = new Uint8Array(0);
+      let expectedLen = -1;
+      const decoder = new TextDecoder("ascii");
+
+      while (state.screenStreaming) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!value || value.length === 0) continue;
+
+        buf = appendBytes(buf, value);
+
+        while (true) {
+          if (expectedLen < 0) {
+            const hdrEnd = findHeaderEnd(buf);
+            if (hdrEnd < 0) {
+              if (buf.length > 4096) buf = buf.slice(buf.length - 1024);
+              break;
+            }
+            const hdrStr = decoder.decode(buf.subarray(0, hdrEnd));
+            const m = /Content-Length:\s*(\d+)/i.exec(hdrStr);
+            buf = buf.slice(hdrEnd + 4);
+            if (m) {
+              expectedLen = parseInt(m[1], 10);
+            } else {
+              expectedLen = -1;
+              continue;
+            }
+          }
+
+          if (expectedLen > 0) {
+            if (buf.length < expectedLen) break;
+            const frame = buf.slice(0, expectedLen);
+            buf = buf.slice(expectedLen);
+            expectedLen = -1;
+            renderJpegBytesToCanvas(frame);
+          } else {
+            expectedLen = -1;
+          }
+        }
+      }
+    } catch (e) {
+      if (!state.screenStreaming || (e && e.name === "AbortError")) return;
+      runFastJpegFallback();
+    }
+  }
+
+  async function runFastJpegFallback() {
+    if (!state.screenStreaming) return;
+    const parts = ($("selScreenQuality").value || "55|0.85").split("|");
+    const q = parts[0];
+    const scale = parts[1];
+    const fps = Math.max(1, Math.min(60, Number($("selScreenFps").value || "30")));
+    const t0 = Date.now();
+    try {
+      const res = await apiFetch(`/api/screen.jpg?q=${q}&scale=${scale}&window=1&t=${t0}`);
+      if (res.ok) {
+        const ab = await res.arrayBuffer();
+        renderJpegBytesToCanvas(new Uint8Array(ab));
+      }
+    } catch (_) {}
+    if (state.screenStreaming) {
+      const delay = Math.max(10, Math.round(1000 / fps) - (Date.now() - t0));
+      screenFallbackTimer = setTimeout(runFastJpegFallback, delay);
+    }
+  }
+
   function startScreenStream() {
+    stopScreenStream();
     state.screenStreaming = true;
+    screenFrameCount = 0;
+    screenPendingJpeg = null;
+    screenDecoding = false;
+
     $("btnScreenToggle").textContent = "⏹ Dừng xem";
     $("btnScreenToggle").className = "btn btn-danger btn-sm";
     $("screenPlaceholder").classList.add("hidden");
-    const img = $("screenImg");
-    img.style.display = "block";
-    img.src = buildMjpegUrl();
+    $("screenCanvas").style.display = "block";
+    $("screenFpsBadge").textContent = "Đang tải...";
+    $("screenFpsBadge").classList.remove("hidden");
+
+    screenFpsTimer = setInterval(() => {
+      if ($("screenFpsBadge")) $("screenFpsBadge").textContent = screenFrameCount + " FPS";
+      screenFrameCount = 0;
+    }, 1000);
+
+    runMjpegFetchStream();
   }
 
   function stopScreenStream() {
     state.screenStreaming = false;
-    const img = $("screenImg");
-    if (img) {
-      img.src = "";
-      img.style.display = "none";
-    }
+    if (screenAbortCtrl) { try { screenAbortCtrl.abort(); } catch (_) {} screenAbortCtrl = null; }
+    if (screenFallbackTimer) { clearTimeout(screenFallbackTimer); screenFallbackTimer = null; }
+    if (screenFpsTimer) { clearInterval(screenFpsTimer); screenFpsTimer = null; }
+    screenPendingJpeg = null;
+    screenDecoding = false;
+
+    const c = $("screenCanvas");
+    if (c) c.style.display = "none";
+    if ($("screenFpsBadge")) $("screenFpsBadge").classList.add("hidden");
     if ($("screenPlaceholder")) $("screenPlaceholder").classList.remove("hidden");
     if ($("btnScreenToggle")) {
       $("btnScreenToggle").textContent = "▶ Bật màn hình";
@@ -458,7 +618,7 @@
 
   function restartScreenIfRunning() {
     if (state.screenStreaming) {
-      $("screenImg").src = buildMjpegUrl();
+      startScreenStream();
     }
   }
 
@@ -474,8 +634,8 @@
   }
 
   function getNormCoords(evt) {
-    const img = $("screenImg");
-    const rect = img.getBoundingClientRect();
+    const canvas = $("screenCanvas");
+    const rect = canvas.getBoundingClientRect();
     const nx = Math.max(0, Math.min(1, (evt.clientX - rect.left) / rect.width));
     const ny = Math.max(0, Math.min(1, (evt.clientY - rect.top) / rect.height));
     return { nx, ny, px: evt.clientX - rect.left, py: evt.clientY - rect.top };
@@ -911,7 +1071,7 @@
       });
     });
 
-    const img = $("screenImg");
+    const img = $("screenCanvas");
     img.addEventListener("pointerdown", (e) => {
       if (state.mouseMode === "view") return;
       e.preventDefault();

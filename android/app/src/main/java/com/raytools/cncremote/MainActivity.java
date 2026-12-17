@@ -61,6 +61,7 @@ public class MainActivity extends AppCompatActivity {
         requestNotificationPermissionIfNeeded();
 
         webView = new WebView(this);
+        webView.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null);
         setContentView(webView);
 
         WebSettings ws = webView.getSettings();
