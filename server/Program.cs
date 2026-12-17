@@ -838,28 +838,55 @@ namespace CncRemoteServer
         }
 
         // ==================== SCREEN CAPTURE & INPUT ====================
+        static IntPtr Find2DCutWindow()
+        {
+            try
+            {
+                Process[] procs = Process.GetProcessesByName("2DCutAhead2.0");
+                if (procs != null && procs.Length > 0 && procs[0].MainWindowHandle != IntPtr.Zero)
+                    return procs[0].MainWindowHandle;
+            }
+            catch { }
+            return IntPtr.Zero;
+        }
+
+        static void Bring2DCutToFrontIfMinimized()
+        {
+            try
+            {
+                IntPtr h = Find2DCutWindow();
+                if (h != IntPtr.Zero)
+                {
+                    if (NativeWin.IsIconic(h)) NativeWin.ShowWindow(h, NativeWin.SW_RESTORE);
+                    NativeWin.SetForegroundWindow(h);
+                }
+            }
+            catch { }
+        }
+
         static Rectangle GetCaptureRect(bool targetWindow)
         {
+            Rectangle screen = Screen.PrimaryScreen.Bounds;
             if (targetWindow)
             {
                 try
                 {
-                    Process[] procs = Process.GetProcessesByName("2DCutAhead2.0");
-                    if (procs != null && procs.Length > 0 && procs[0].MainWindowHandle != IntPtr.Zero)
+                    IntPtr h = Find2DCutWindow();
+                    if (h != IntPtr.Zero && !NativeWin.IsIconic(h))
                     {
                         NativeWin.RECT r;
-                        if (NativeWin.GetWindowRect(procs[0].MainWindowHandle, out r))
+                        if (NativeWin.GetWindowRect(h, out r))
                         {
-                            int w = r.Right - r.Left;
-                            int h = r.Bottom - r.Top;
-                            if (w > 100 && h > 100)
-                                return new Rectangle(r.Left, r.Top, w, h);
+                            Rectangle winRect = Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom);
+                            Rectangle clipped = Rectangle.Intersect(winRect, screen);
+                            if (clipped.Width >= 200 && clipped.Height >= 150)
+                                return clipped;
                         }
                     }
                 }
                 catch { }
             }
-            return Screen.PrimaryScreen.Bounds;
+            return screen;
         }
 
         static byte[] CaptureScreenJpeg(int quality, double scale, bool targetWindow)
@@ -925,9 +952,11 @@ namespace CncRemoteServer
             if (fps < 1) fps = 1;
             if (fps > 60) fps = 60;
 
+            if (targetWindow) Bring2DCutToFrontIfMinimized();
+
             int frameIntervalMs = Math.Max(15, 1000 / fps);
             string boundary = "mjpegframe";
-            res.ContentType = "multipart/x-mixed-replace; boundary=--" + boundary;
+            res.ContentType = "multipart/x-mixed-replace; boundary=" + boundary;
             res.Headers["Cache-Control"] = "no-store, no-cache, must-revalidate";
             res.Headers["Pragma"] = "no-cache";
             res.SendChunked = true;
