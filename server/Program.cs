@@ -9,10 +9,12 @@ using System.Linq;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using System.Xml;
@@ -38,6 +40,12 @@ namespace CncRemoteServer
         public int screenQuality = 55;
         public double screenScale = 0.85;
         public int screenFps = 30;
+        public double safeTopRightX = 2050.0;
+        public double safeTopRightY = 6200.0;
+        public double safeTopLeftX = 0.0;
+        public double safeTopLeftY = 6200.0;
+        public double safeBottomRightX = 2050.0;
+        public double safeBottomRightY = 0.0;
     }
 
     public class AlarmEntry
@@ -108,6 +116,12 @@ namespace CncRemoteServer
         public static extern bool SetForegroundWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
         public static extern bool IsIconic(IntPtr hWnd);
 
         [DllImport("user32.dll")]
@@ -127,7 +141,7 @@ namespace CncRemoteServer
 
     class Program
     {
-        public const string SERVER_VERSION = "1.3.0";
+        public const string SERVER_VERSION = "1.4.0";
 
         static string BaseDir;
         static string WwwDir;
@@ -525,7 +539,7 @@ namespace CncRemoteServer
                     if (ir == null || alm == null) throw new IOException("Read failed");
 
                     slowTick++;
-                    if (slowTick >= 4 || cachedFinish == 0)
+                    if (slowTick >= 10 || cachedFinish == 0)
                     {
                         slowTick = 0;
                         ushort[] stat = ReadInputRegisters(stream, 300, 4);
@@ -593,7 +607,7 @@ namespace CncRemoteServer
 
                     _modbusFailStreak = 0;
                     EvaluateAlerts(snap);
-                    Thread.Sleep(250);
+                    Thread.Sleep(90);
                 }
                 catch
                 {
@@ -796,7 +810,7 @@ namespace CncRemoteServer
         {
             while (true)
             {
-                Thread.Sleep(100);
+                Thread.Sleep(60);
                 UiBot.CheckHoldWatchdog();
                 bool anyHoldActive = false;
                 lock (KeyLock)
@@ -1140,11 +1154,198 @@ namespace CncRemoteServer
             }
         }
 
+        // ==================== WEBSOCKET REALTIME CONTROL (<5ms) ====================
+        static TelemetrySnapshot GetTelemetryCopy()
+        {
+            lock (TelemetryLock) { return LatestTelemetry; }
+        }
+
+        static Dictionary<string, object> BuildSafePointsDict()
+        {
+            lock (ConfigLock)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "top_right", new Dictionary<string, object> { { "label", "Góc Trên Bên Phải" }, { "x", Config.safeTopRightX }, { "y", Config.safeTopRightY } } },
+                    { "top_left", new Dictionary<string, object> { { "label", "Góc Trên Bên Trái" }, { "x", Config.safeTopLeftX }, { "y", Config.safeTopLeftY } } },
+                    { "bottom_right", new Dictionary<string, object> { { "label", "Góc Dưới Bên Phải" }, { "x", Config.safeBottomRightX }, { "y", Config.safeBottomRightY } } }
+                };
+            }
+        }
+
+        static Dictionary<string, object> BuildStatusPayload()
+        {
+            TelemetrySnapshot snap = GetTelemetryCopy();
+            string keyBits;
+            lock (KeyLock) { keyBits = BuildKeyStateString(); }
+            long latestAlertId;
+            lock (AlertLock) { latestAlertId = Alerts.Count > 0 ? Alerts[Alerts.Count - 1].id : 0; }
+
+            Dictionary<string, object> outObj = new Dictionary<string, object>();
+            outObj["telemetry"] = snap;
+            outObj["keysState"] = keyBits;
+            outObj["latestAlertId"] = latestAlertId;
+            outObj["isAdmin"] = IsRunningAsAdmin();
+            outObj["version"] = SERVER_VERSION;
+            outObj["safeMove"] = UiBot.GetSafeMoveState();
+            outObj["safePoints"] = BuildSafePointsDict();
+            return outObj;
+        }
+
+        static void HandleWebSocket(HttpListenerContext ctx)
+        {
+            if (!IsAuthorized(ctx.Request))
+            {
+                ctx.Response.StatusCode = 401;
+                ctx.Response.Close();
+                return;
+            }
+
+            WebSocket ws = null;
+            bool closed = false;
+            object sendLock = new object();
+            JavaScriptSerializer wsJson = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
+
+            try
+            {
+                HttpListenerWebSocketContext wsCtx = ctx.AcceptWebSocketAsync(null).Result;
+                ws = wsCtx.WebSocket;
+                Console.WriteLine("[WS] Client connected (" + ctx.Request.RemoteEndPoint + ")");
+
+                // Push live telemetry every 150ms over the open WebSocket
+                Thread pusher = new Thread(new ThreadStart(delegate
+                {
+                    JavaScriptSerializer pushJson = new JavaScriptSerializer { MaxJsonLength = 4 * 1024 * 1024 };
+                    while (!closed && ws != null && ws.State == WebSocketState.Open)
+                    {
+                        try
+                        {
+                            Dictionary<string, object> msg = new Dictionary<string, object>();
+                            msg["type"] = "status";
+                            msg["data"] = BuildStatusPayload();
+                            byte[] payload = Encoding.UTF8.GetBytes(pushJson.Serialize(msg));
+                            lock (sendLock)
+                            {
+                                if (!closed && ws.State == WebSocketState.Open)
+                                {
+                                    ws.SendAsync(new ArraySegment<byte>(payload), WebSocketMessageType.Text, true, CancellationToken.None).Wait();
+                                }
+                            }
+                        }
+                        catch { break; }
+                        Thread.Sleep(150);
+                    }
+                }));
+                pusher.IsBackground = true;
+                pusher.Start();
+
+                // Read incoming low-latency control commands
+                byte[] buf = new byte[4096];
+                while (ws.State == WebSocketState.Open)
+                {
+                    WebSocketReceiveResult result = ws.ReceiveAsync(new ArraySegment<byte>(buf), CancellationToken.None).Result;
+                    if (result.MessageType == WebSocketMessageType.Close)
+                    {
+                        try { ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", CancellationToken.None).Wait(); } catch { }
+                        break;
+                    }
+                    if (result.MessageType != WebSocketMessageType.Text || result.Count <= 0) continue;
+
+                    string raw = Encoding.UTF8.GetString(buf, 0, result.Count);
+                    _lastClientActivityUtc = DateTime.UtcNow;
+
+                    Dictionary<string, object> cmd = null;
+                    try { cmd = wsJson.Deserialize<Dictionary<string, object>>(raw); } catch { continue; }
+                    if (cmd == null) continue;
+
+                    string t = GetStr(cmd, "t", "");
+                    Dictionary<string, object> resObj = null;
+
+                    if (t == "d")
+                    {
+                        int k = GetInt(cmd, "k", -1);
+                        if (k >= 0 && k <= 31) resObj = UiBot.HoldControlKey(k, true);
+                    }
+                    else if (t == "u")
+                    {
+                        int k = GetInt(cmd, "k", -1);
+                        if (k >= 0 && k <= 31) resObj = UiBot.HoldControlKey(k, false);
+                    }
+                    else if (t == "tap")
+                    {
+                        int k = GetInt(cmd, "k", -1);
+                        if (k >= 0 && k <= 31) resObj = UiBot.TapControlKey(k);
+                    }
+                    else if (t == "mod")
+                    {
+                        int k = GetInt(cmd, "k", -1);
+                        bool v = GetInt(cmd, "v", 0) != 0 || GetBool(cmd, "v", false);
+                        if (k == 27 || k == 31) resObj = UiBot.SetModifierHold(k, v);
+                    }
+                    else if (t == "fn")
+                    {
+                        bool v = GetInt(cmd, "v", 0) != 0 || GetBool(cmd, "v", false);
+                        lock (KeyLock)
+                        {
+                            KeyState[19] = v;
+                            if (v) _lastFnPressUtc = DateTime.UtcNow;
+                        }
+                    }
+                    else if (t == "p")
+                    {
+                        UiBot.PingHold();
+                        lock (KeyLock) { _lastHoldPingUtc = DateTime.UtcNow; }
+                    }
+                    else if (t == "rel")
+                    {
+                        UiBot.ReleaseMouseHold("WS release-all");
+                        ReleaseAllKeys("WS release-all");
+                    }
+
+                    // Send error feedback immediately if a control command failed
+                    if (resObj != null && resObj.ContainsKey("ok") && !Convert.ToBoolean(resObj["ok"]))
+                    {
+                        Dictionary<string, object> ack = new Dictionary<string, object>
+                        {
+                            { "type", "err" },
+                            { "error", GetStr(resObj, "error", "Lỗi lệnh điều khiển") }
+                        };
+                        byte[] errBytes = Encoding.UTF8.GetBytes(wsJson.Serialize(ack));
+                        lock (sendLock)
+                        {
+                            if (!closed && ws.State == WebSocketState.Open)
+                                ws.SendAsync(new ArraySegment<byte>(errBytes), WebSocketMessageType.Text, true, CancellationToken.None).Wait();
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                closed = true;
+                // SAFETY: if phone drops Wi-Fi/4G while holding Jog or Fast/Step, immediately release!
+                UiBot.ReleaseMouseHold("WS client disconnected");
+                if (ws != null) { try { ws.Dispose(); } catch { } }
+                Console.WriteLine("[WS] Client disconnected");
+            }
+        }
+
         // ==================== HTTP HANDLER ====================
         static void HandleRequest(HttpListenerContext ctx)
         {
             HttpListenerRequest req = ctx.Request;
             HttpListenerResponse res = ctx.Response;
+            string path = req.Url.AbsolutePath;
+
+            // Instant WebSocket channel for zero-lag Jog/Control + live telemetry
+            if (path == "/ws" && req.IsWebSocketRequest)
+            {
+                Thread wsThread = new Thread(new ThreadStart(delegate { HandleWebSocket(ctx); }));
+                wsThread.IsBackground = true;
+                wsThread.Start();
+                return;
+            }
+
             AddCors(res);
 
             if (req.HttpMethod == "OPTIONS")
@@ -1154,7 +1355,6 @@ namespace CncRemoteServer
                 return;
             }
 
-            string path = req.Url.AbsolutePath;
             try
             {
                 // Public endpoints
@@ -1205,20 +1405,7 @@ namespace CncRemoteServer
 
                 if (path == "/api/status")
                 {
-                    TelemetrySnapshot snap;
-                    lock (TelemetryLock) { snap = LatestTelemetry; }
-                    string keyBits;
-                    lock (KeyLock) { keyBits = BuildKeyStateString(); }
-                    long latestAlertId;
-                    lock (AlertLock) { latestAlertId = Alerts.Count > 0 ? Alerts[Alerts.Count - 1].id : 0; }
-
-                    Dictionary<string, object> outObj = new Dictionary<string, object>();
-                    outObj["telemetry"] = snap;
-                    outObj["keysState"] = keyBits;
-                    outObj["latestAlertId"] = latestAlertId;
-                    outObj["isAdmin"] = IsRunningAsAdmin();
-                    outObj["version"] = SERVER_VERSION;
-                    WriteJson(res, outObj);
+                    WriteJson(res, BuildStatusPayload());
                     return;
                 }
 
@@ -1268,7 +1455,42 @@ namespace CncRemoteServer
                     int idx = GetInt(body, "keyIndex", -1);
                     bool pressed = GetBool(body, "pressed", false);
                     if (idx < 0 || idx > 31) { res.StatusCode = 400; WriteJson(res, Err("Invalid keyIndex")); return; }
-                    WriteJson(res, UiBot.ToggleControlKey(idx, pressed));
+                    WriteJson(res, UiBot.SetModifierHold(idx, pressed));
+                    return;
+                }
+
+                if (path == "/api/key/mod" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    int idx = GetInt(body, "keyIndex", -1);
+                    bool pressed = GetBool(body, "pressed", false);
+                    if (idx != 27 && idx != 31) { res.StatusCode = 400; WriteJson(res, Err("Invalid modifier keyIndex")); return; }
+                    WriteJson(res, UiBot.SetModifierHold(idx, pressed));
+                    return;
+                }
+
+                // ---- Closed-Loop Safe Point Auto-Move ----
+                if (path == "/api/safe-move" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    string target = GetStr(body, "target", "").Trim().ToLowerInvariant();
+                    double tx = 0, ty = 0;
+                    string label = "";
+                    lock (ConfigLock)
+                    {
+                        if (target == "top_right") { label = "Góc Trên Bên Phải"; tx = Config.safeTopRightX; ty = Config.safeTopRightY; }
+                        else if (target == "top_left") { label = "Góc Trên Bên Trái"; tx = Config.safeTopLeftX; ty = Config.safeTopLeftY; }
+                        else if (target == "bottom_right") { label = "Góc Dưới Bên Phải"; tx = Config.safeBottomRightX; ty = Config.safeBottomRightY; }
+                        else { res.StatusCode = 400; WriteJson(res, Err("Điểm an toàn không hợp lệ: " + target)); return; }
+                    }
+                    WriteJson(res, UiBot.StartSafeMove(target, label, tx, ty, GetTelemetryCopy));
+                    return;
+                }
+
+                if (path == "/api/safe-move/cancel" && req.HttpMethod == "POST")
+                {
+                    UiBot.CancelSafeMove("Người dùng bấm Hủy trên điện thoại");
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "message", "Đã gửi lệnh hủy về Điểm An Toàn" } });
                     return;
                 }
 
@@ -1601,7 +1823,13 @@ namespace CncRemoteServer
                             { "githubRepo", Config.githubRepo },
                             { "screenQuality", Config.screenQuality },
                             { "screenScale", Config.screenScale },
-                            { "screenFps", Config.screenFps }
+                            { "screenFps", Config.screenFps },
+                            { "safeTopRightX", Config.safeTopRightX },
+                            { "safeTopRightY", Config.safeTopRightY },
+                            { "safeTopLeftX", Config.safeTopLeftX },
+                            { "safeTopLeftY", Config.safeTopLeftY },
+                            { "safeBottomRightX", Config.safeBottomRightX },
+                            { "safeBottomRightY", Config.safeBottomRightY }
                         };
                         WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "settings", cfg } });
                     }
@@ -1628,6 +1856,12 @@ namespace CncRemoteServer
                         if (body.ContainsKey("screenQuality")) Config.screenQuality = GetInt(body, "screenQuality", Config.screenQuality);
                         if (body.ContainsKey("screenScale")) Config.screenScale = GetDouble(body, "screenScale", Config.screenScale);
                         if (body.ContainsKey("screenFps")) Config.screenFps = GetInt(body, "screenFps", Config.screenFps);
+                        if (body.ContainsKey("safeTopRightX")) Config.safeTopRightX = GetDouble(body, "safeTopRightX", Config.safeTopRightX);
+                        if (body.ContainsKey("safeTopRightY")) Config.safeTopRightY = GetDouble(body, "safeTopRightY", Config.safeTopRightY);
+                        if (body.ContainsKey("safeTopLeftX")) Config.safeTopLeftX = GetDouble(body, "safeTopLeftX", Config.safeTopLeftX);
+                        if (body.ContainsKey("safeTopLeftY")) Config.safeTopLeftY = GetDouble(body, "safeTopLeftY", Config.safeTopLeftY);
+                        if (body.ContainsKey("safeBottomRightX")) Config.safeBottomRightX = GetDouble(body, "safeBottomRightX", Config.safeBottomRightX);
+                        if (body.ContainsKey("safeBottomRightY")) Config.safeBottomRightY = GetDouble(body, "safeBottomRightY", Config.safeBottomRightY);
                     }
                     EnsureUploadDir();
                     SaveConfig();
@@ -1819,7 +2053,8 @@ namespace CncRemoteServer
 
         static void WriteJson(HttpListenerResponse res, object obj)
         {
-            byte[] data = Encoding.UTF8.GetBytes(Json.Serialize(obj));
+            JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
+            byte[] data = Encoding.UTF8.GetBytes(ser.Serialize(obj));
             res.ContentType = "application/json; charset=utf-8";
             res.ContentLength64 = data.Length;
             res.OutputStream.Write(data, 0, data.Length);
@@ -1839,7 +2074,8 @@ namespace CncRemoteServer
                 {
                     string s = sr.ReadToEnd();
                     if (string.IsNullOrWhiteSpace(s)) return new Dictionary<string, object>();
-                    Dictionary<string, object> d = Json.Deserialize<Dictionary<string, object>>(s);
+                    JavaScriptSerializer ser = new JavaScriptSerializer { MaxJsonLength = 32 * 1024 * 1024 };
+                    Dictionary<string, object> d = ser.Deserialize<Dictionary<string, object>>(s);
                     return d ?? new Dictionary<string, object>();
                 }
             }

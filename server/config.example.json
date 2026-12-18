@@ -14,6 +14,12 @@
   "telegramEnabled": false,
   "githubRepo": "OWNER/REPO",
   "screenQuality": 55,
-  "screenScale": 0.75,
-  "screenFps": 4
+  "screenScale": 0.85,
+  "screenFps": 30,
+  "safeTopRightX": 2050.0,
+  "safeTopRightY": 6200.0,
+  "safeTopLeftX": 0.0,
+  "safeTopLeftY": 6200.0,
+  "safeBottomRightX": 2050.0,
+  "safeBottomRightY": 0.0
 }

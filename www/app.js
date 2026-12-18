@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "1.3.0";
+  const APP_VERSION = "1.4.0";
   const DEFAULT_PIN = "130397";
   const isAndroid = typeof window.AndroidBridge !== "undefined";
 
@@ -27,7 +27,16 @@
     holdingKey: null,
     holdPingTimer: null,
     fnHeld: false,
-    toggleStates: { 27: false, 31: false },
+    modHeld: { 27: false, 31: false },
+    safeMoveRunning: false,
+    safePoints: {
+      top_right: { label: "Góc Trên Bên Phải", x: 2050, y: 6200 },
+      top_left: { label: "Góc Trên Bên Trái", x: 0, y: 6200 },
+      bottom_right: { label: "Góc Dưới Bên Phải", x: 2050, y: 0 }
+    },
+    ws: null,
+    wsOpen: false,
+    wsReconnectTimer: null,
     statusTimer: null,
     alertsTimer: null
   };
@@ -242,15 +251,89 @@
     return APP_VERSION;
   }
 
-  // ==================== TELEMETRY & ALERTS ====================
+  // ==================== REALTIME WEBSOCKET + TELEMETRY & ALERTS ====================
+  function buildWsUrl() {
+    const base = state.serverUrl.replace(/\/+$/, "").replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
+    return base + "/ws?token=" + encodeURIComponent(state.token);
+  }
+
+  function connectWs() {
+    disconnectWs();
+    if (!state.token || !state.serverUrl || typeof WebSocket === "undefined") return;
+    try {
+      const sock = new WebSocket(buildWsUrl());
+      state.ws = sock;
+      sock.onopen = () => {
+        if (state.ws !== sock) return;
+        state.wsOpen = true;
+        if ($("wsBadge")) $("wsBadge").classList.remove("hidden");
+        // Pause HTTP status polling while WS pushes every 150ms
+        if (state.statusTimer) { clearInterval(state.statusTimer); state.statusTimer = null; }
+      };
+      sock.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === "status" && msg.data) {
+            applyStatusData(msg.data);
+          } else if (msg.type === "err" && msg.error) {
+            showToast("❌ " + msg.error);
+          }
+        } catch (_) {}
+      };
+      sock.onclose = () => {
+        if (state.ws !== sock) return;
+        state.wsOpen = false;
+        state.ws = null;
+        if ($("wsBadge")) $("wsBadge").classList.add("hidden");
+        // Fall back to HTTP status polling immediately and retry WS
+        if (state.token && !state.statusTimer) {
+          state.statusTimer = setInterval(pollStatus, 450);
+        }
+        if (state.token) {
+          clearTimeout(state.wsReconnectTimer);
+          state.wsReconnectTimer = setTimeout(connectWs, 2500);
+        }
+      };
+      sock.onerror = () => {
+        try { sock.close(); } catch (_) {}
+      };
+    } catch (_) {
+      state.wsOpen = false;
+    }
+  }
+
+  function disconnectWs() {
+    clearTimeout(state.wsReconnectTimer);
+    state.wsReconnectTimer = null;
+    state.wsOpen = false;
+    if ($("wsBadge")) $("wsBadge").classList.add("hidden");
+    if (state.ws) {
+      const old = state.ws;
+      state.ws = null;
+      try { old.close(); } catch (_) {}
+    }
+  }
+
+  function wsSend(obj) {
+    if (state.ws && state.wsOpen && state.ws.readyState === 1) {
+      try {
+        state.ws.send(JSON.stringify(obj));
+        return true;
+      } catch (_) {}
+    }
+    return false;
+  }
+
   function startPolling() {
     stopPolling();
     pollStatus();
     state.statusTimer = setInterval(pollStatus, 450);
     state.alertsTimer = setInterval(() => loadAlerts(false), 2500);
+    connectWs();
   }
 
   function stopPolling() {
+    disconnectWs();
     if (state.statusTimer) clearInterval(state.statusTimer);
     if (state.alertsTimer) clearInterval(state.alertsTimer);
     state.statusTimer = null;
@@ -261,54 +344,104 @@
     if (!state.token) return;
     try {
       const data = await apiJson("/api/status");
-      const t = data.telemetry;
-      if (!t) return;
-
-      $("valX").textContent = Number(t.x || 0).toFixed(3);
-      $("valY").textContent = Number(t.y || 0).toFixed(3);
-      $("valZ").textContent = Number(t.z || 0).toFixed(3);
-      $("valF").textContent = Number(t.f || 0).toFixed(3);
-      $("valFile").textContent = t.currentFile || "--";
-      $("valPower").textContent = t.power || 0;
-      $("valHeight").textContent = Number(t.setCutHeight || 0).toFixed(1) + "/" + Number(t.actualCutHeight || 0).toFixed(1);
-      $("valProgress").textContent = Number(t.progress || 0).toFixed(0);
-      $("valFinish").textContent = t.finishCount || 0;
-
-      $("stateText").textContent = t.stateName || "--";
-      $("modeBadge").textContent = t.modeName || "--";
-
-      const dot = $("stateDot");
-      dot.className = "dot " + (
-        !t.modbusOnline ? "dot-gray" :
-        (t.hasAlarm || t.state === 3 || t.state === 6) ? "dot-red" :
-        t.state === 2 ? "dot-blue" :
-        t.state === 5 ? "dot-amber" : "dot-green"
-      );
-
-      if (t.alarms && t.alarms.length > 0) {
-        $("alarmBannerMsg").textContent = t.alarms.map((a) => `[#${a.id}] ${a.vi || a.en}`).join(" • ");
-        $("alarmBanner").classList.remove("hidden");
-      } else {
-        $("alarmBanner").classList.add("hidden");
-      }
-
-      if (data.isAdmin === false) $("adminWarning").classList.remove("hidden");
-      else $("adminWarning").classList.add("hidden");
-
-      if (data.keysState && data.keysState.length === 32) {
-        state.toggleStates[27] = data.keysState[27] === "1";
-        state.toggleStates[31] = data.keysState[31] === "1";
-        updateToggleUI();
-      }
+      applyStatusData(data);
     } catch (_) {
       $("stateDot").className = "dot dot-gray";
       $("stateText").textContent = "Mất kết nối Server";
     }
   }
 
-  function updateToggleUI() {
-    $("btnToggleHigh").classList.toggle("active", !!state.toggleStates[27]);
-    $("btnToggleStep").classList.toggle("active", !!state.toggleStates[31]);
+  function applyStatusData(data) {
+    if (!data) return;
+    const t = data.telemetry;
+    if (!t) return;
+
+    $("valX").textContent = Number(t.x || 0).toFixed(3);
+    $("valY").textContent = Number(t.y || 0).toFixed(3);
+    $("valZ").textContent = Number(t.z || 0).toFixed(3);
+    $("valF").textContent = Number(t.f || 0).toFixed(3);
+    $("valFile").textContent = t.currentFile || "--";
+    $("valPower").textContent = t.power || 0;
+    $("valHeight").textContent = Number(t.setCutHeight || 0).toFixed(1) + "/" + Number(t.actualCutHeight || 0).toFixed(1);
+    $("valProgress").textContent = Number(t.progress || 0).toFixed(0);
+    $("valFinish").textContent = t.finishCount || 0;
+
+    $("stateText").textContent = t.stateName || "--";
+    $("modeBadge").textContent = t.modeName || "--";
+
+    const dot = $("stateDot");
+    dot.className = "dot " + (
+      !t.modbusOnline ? "dot-gray" :
+      (t.hasAlarm || t.state === 3 || t.state === 6) ? "dot-red" :
+      t.state === 2 ? "dot-blue" :
+      t.state === 5 ? "dot-amber" : "dot-green"
+    );
+
+    if (t.alarms && t.alarms.length > 0) {
+      $("alarmBannerMsg").textContent = t.alarms.map((a) => `[#${a.id}] ${a.vi || a.en}`).join(" • ");
+      $("alarmBanner").classList.remove("hidden");
+    } else {
+      $("alarmBanner").classList.add("hidden");
+    }
+
+    if (data.isAdmin === false) $("adminWarning").classList.remove("hidden");
+    else $("adminWarning").classList.add("hidden");
+
+    if (data.safePoints) {
+      state.safePoints = data.safePoints;
+      renderSafePointLabels();
+    }
+    if (data.safeMove) {
+      renderSafeMoveBanner(data.safeMove);
+    }
+  }
+
+  function renderSafePointLabels() {
+    const sp = state.safePoints || {};
+    if (sp.top_right && $("lblSafeTR")) $("lblSafeTR").textContent = `X: ${Number(sp.top_right.x).toFixed(1)} • Y: ${Number(sp.top_right.y).toFixed(1)}`;
+    if (sp.top_left && $("lblSafeTL")) $("lblSafeTL").textContent = `X: ${Number(sp.top_left.x).toFixed(1)} • Y: ${Number(sp.top_left.y).toFixed(1)}`;
+    if (sp.bottom_right && $("lblSafeBR")) $("lblSafeBR").textContent = `X: ${Number(sp.bottom_right.x).toFixed(1)} • Y: ${Number(sp.bottom_right.y).toFixed(1)}`;
+  }
+
+  function renderSafeMoveBanner(sm) {
+    state.safeMoveRunning = !!sm.running;
+    const banner = $("safeMoveBanner");
+    const msgEl = $("safeMoveMsg");
+    const cancelBtn = $("btnCancelSafeMove");
+    if (!banner || !msgEl) return;
+    if (sm.running || (sm.status && sm.status.length > 0)) {
+      msgEl.textContent = sm.status || "Đang chạy về Điểm An Toàn...";
+      banner.classList.remove("hidden");
+      if (cancelBtn) cancelBtn.classList.toggle("hidden", !sm.running);
+    } else {
+      banner.classList.add("hidden");
+    }
+  }
+
+  async function triggerSafeMove(targetKey) {
+    const sp = (state.safePoints && state.safePoints[targetKey]) || { label: targetKey, x: 0, y: 0 };
+    const ok = await showConfirm(
+      "🛡 Xác nhận Về Điểm An Toàn",
+      `Đưa đầu cắt về ${sp.label}\n(Tọa độ X: ${Number(sp.x).toFixed(1)} mm, Y: ${Number(sp.y).toFixed(1)} mm).\n\nMáy sẽ tự nâng trục Z lên 0.00 trước rồi mới chạy X → Y. Bạn chắc chắn không có vật cản trên bàn cắt?`
+    );
+    if (!ok) return;
+    closeModal("modalSafePos");
+    haptic(35);
+    try {
+      const r = await apiJson("/api/safe-move", { target: targetKey });
+      if (r.ok) showToast("🛡 " + (r.message || "Đang chạy về Điểm An Toàn..."));
+      else showToast("❌ " + (r.error || "Không thể chạy về Điểm An Toàn"));
+    } catch (e) {
+      showToast("❌ Lỗi: " + e.message);
+    }
+  }
+
+  async function cancelSafeMove() {
+    haptic(50);
+    try {
+      await apiJson("/api/safe-move/cancel", {});
+      showToast("⏹ Đã hủy về Điểm An Toàn");
+    } catch (_) {}
   }
 
   async function loadAlerts(initial) {
@@ -374,7 +507,24 @@
     }
   }
 
-  // ==================== WIRELESS KEY CONTROL & FN HOLD ====================
+  // ==================== INSTANT KEY CONTROL (WS <5ms + FN / FAST / STEP HOLD) ====================
+  function ensureHoldPingLoop() {
+    const needPing = state.holdingKey !== null || state.modHeld[27] || state.modHeld[31];
+    if (needPing && !state.holdPingTimer) {
+      state.holdPingTimer = setInterval(() => {
+        if (state.holdingKey !== null || state.modHeld[27] || state.modHeld[31]) {
+          if (!wsSend({ t: "p" })) apiJson("/api/key/ping", {}).catch(() => {});
+        } else {
+          clearInterval(state.holdPingTimer);
+          state.holdPingTimer = null;
+        }
+      }, 180);
+    } else if (!needPing && state.holdPingTimer) {
+      clearInterval(state.holdPingTimer);
+      state.holdPingTimer = null;
+    }
+  }
+
   function setFnUi(pressed) {
     state.fnHeld = pressed;
     const shell = document.querySelector(".pendant-shell");
@@ -390,13 +540,27 @@
     }
   }
 
-  async function setFnHold(pressed) {
+  function setFnHold(pressed) {
     if (state.fnHeld === pressed) return;
     setFnUi(pressed);
-    if (pressed) haptic(20);
-    try {
-      await apiJson("/api/key/fn", { pressed });
-    } catch (_) {}
+    if (pressed) haptic(18);
+    if (!wsSend({ t: "fn", v: pressed ? 1 : 0 })) {
+      apiJson("/api/key/fn", { pressed }).catch(() => {});
+    }
+  }
+
+  function setModHold(idx, pressed, el) {
+    if (!!state.modHeld[idx] === !!pressed) return;
+    state.modHeld[idx] = !!pressed;
+    const targetEl = el || (idx === 27 ? $("btnHoldFast") : $("btnHoldStep"));
+    if (targetEl) targetEl.classList.toggle("holding", !!pressed);
+    if (pressed) haptic(18);
+    ensureHoldPingLoop();
+    if (!wsSend({ t: "mod", k: idx, v: pressed ? 1 : 0 })) {
+      apiJson("/api/key/mod", { keyIndex: idx, pressed: !!pressed }).then((res) => {
+        if (res && !res.ok) showToast("❌ " + (res.error || "Không giữ được chế độ"));
+      }).catch(() => {});
+    }
   }
 
   async function tapKey(idx, confirmKind, needFn) {
@@ -409,74 +573,56 @@
       const ok = await showConfirm("Xác nhận Bắt đầu cắt (Start)", "Bạn chắc chắn bàn cắt đã an toàn để máy chạy?");
       if (!ok) return;
     }
-    haptic(30);
+    haptic(22);
+    if (wsSend({ t: "tap", k: idx })) return;
     try {
-      const res = await apiJson("/api/key/tap", { keyIndex: idx, durationMs: 150 });
+      const res = await apiJson("/api/key/tap", { keyIndex: idx, durationMs: 120 });
       if (!res.ok) showToast("❌ " + (res.error || "Không bấm được nút trên 2DCutAhead"));
     } catch (e) {
       showToast("Lỗi gửi lệnh: " + e.message);
     }
   }
 
-  async function toggleKey(idx) {
-    haptic(20);
-    const next = !state.toggleStates[idx];
-    try {
-      const res = await apiJson("/api/key/toggle", { keyIndex: idx, pressed: next });
-      if (res.ok) {
-        state.toggleStates[idx] = res.pressed !== undefined ? !!res.pressed : next;
-        updateToggleUI();
-      } else {
-        showToast("❌ " + (res.error || "Không đổi được trạng thái"));
-      }
-    } catch (e) {
-      showToast("Lỗi chuyển chế độ: " + e.message);
-    }
-  }
-
-  async function startHold(idx, el) {
+  function startHold(idx, el) {
     if (state.holdingKey === idx) return;
-    await stopHold();
+    if (state.holdingKey !== null) stopHold();
     state.holdingKey = idx;
     if (el) el.classList.add("holding");
-    haptic(25);
-    try {
-      const res = await apiJson("/api/key/hold", { keyIndex: idx, pressed: true });
-      if (!res.ok) {
+    haptic(18);
+    ensureHoldPingLoop();
+    if (wsSend({ t: "d", k: idx })) return;
+    apiJson("/api/key/hold", { keyIndex: idx, pressed: true }).then((res) => {
+      if (res && !res.ok) {
         showToast("❌ " + (res.error || "Không giữ được nút Jog"));
-        stopHold();
-        return;
+        stopHold(idx);
       }
-      state.holdPingTimer = setInterval(() => {
-        if (state.holdingKey !== null) apiJson("/api/key/ping", {}).catch(() => {});
-      }, 250);
-    } catch (_) {
-      stopHold();
-    }
+    }).catch(() => stopHold(idx));
   }
 
-  async function stopHold() {
-    if (state.holdPingTimer) {
-      clearInterval(state.holdPingTimer);
-      state.holdPingTimer = null;
-    }
+  function stopHold(onlyIdx) {
+    if (onlyIdx !== undefined && state.holdingKey !== onlyIdx) return;
     document.querySelectorAll("[data-hold].holding").forEach((el) => el.classList.remove("holding"));
-    if (state.holdingKey === null) return;
+    if (state.holdingKey === null) {
+      ensureHoldPingLoop();
+      return;
+    }
     const prev = state.holdingKey;
     state.holdingKey = null;
-    try {
-      await apiJson("/api/key/hold", { keyIndex: prev, pressed: false });
-    } catch (_) {}
+    ensureHoldPingLoop();
+    if (wsSend({ t: "u", k: prev })) return;
+    apiJson("/api/key/hold", { keyIndex: prev, pressed: false }).catch(() => {});
   }
 
-  async function releaseAllKeys() {
-    await stopHold();
-    setFnUi(false);
-    haptic(50);
-    try {
-      await apiJson("/api/key/release-all", {});
-      showToast("Đã nhả toàn bộ phím an toàn");
-    } catch (_) {}
+  function releaseAllKeys() {
+    stopHold();
+    setModHold(27, false);
+    setModHold(31, false);
+    setFnHold(false);
+    haptic(45);
+    if (!wsSend({ t: "rel" })) {
+      apiJson("/api/key/release-all", {}).catch(() => {});
+    }
+    showToast("Đã nhả toàn bộ phím an toàn");
   }
 
   // ==================== LIVE SCREEN 60FPS MJPEG STREAM -> GPU CANVAS ====================
@@ -940,6 +1086,12 @@
         $("cfgTgToken").value = s.telegramBotToken || "";
         $("cfgTgChatId").value = s.telegramChatId || "";
         $("cfgGithubRepo").value = s.githubRepo || localStorage.getItem("cnc_github_repo") || "nhtu1997/remote-2dcutahead";
+        if ($("cfgSafeTrX")) $("cfgSafeTrX").value = s.safeTopRightX !== undefined ? s.safeTopRightX : 2050;
+        if ($("cfgSafeTrY")) $("cfgSafeTrY").value = s.safeTopRightY !== undefined ? s.safeTopRightY : 6200;
+        if ($("cfgSafeTlX")) $("cfgSafeTlX").value = s.safeTopLeftX !== undefined ? s.safeTopLeftX : 0;
+        if ($("cfgSafeTlY")) $("cfgSafeTlY").value = s.safeTopLeftY !== undefined ? s.safeTopLeftY : 6200;
+        if ($("cfgSafeBrX")) $("cfgSafeBrX").value = s.safeBottomRightX !== undefined ? s.safeBottomRightX : 2050;
+        if ($("cfgSafeBrY")) $("cfgSafeBrY").value = s.safeBottomRightY !== undefined ? s.safeBottomRightY : 0;
       }
       if (iRes) renderServerIpInfo(iRes);
     } catch (_) {}
@@ -967,7 +1119,13 @@
       telegramEnabled: $("cfgTgEnabled").checked,
       telegramBotToken: $("cfgTgToken").value.trim(),
       telegramChatId: $("cfgTgChatId").value.trim(),
-      githubRepo: repo
+      githubRepo: repo,
+      safeTopRightX: parseFloat($("cfgSafeTrX").value) || 0,
+      safeTopRightY: parseFloat($("cfgSafeTrY").value) || 0,
+      safeTopLeftX: parseFloat($("cfgSafeTlX").value) || 0,
+      safeTopLeftY: parseFloat($("cfgSafeTlY").value) || 0,
+      safeBottomRightX: parseFloat($("cfgSafeBrX").value) || 0,
+      safeBottomRightY: parseFloat($("cfgSafeBrY").value) || 0
     };
     const np = $("cfgNewPin").value.trim();
     if (np.length >= 4) payload.newPin = np;
@@ -1069,18 +1227,26 @@
     $("btnLogin").onclick = doLogin;
     $("loginPin").addEventListener("keydown", (e) => { if (e.key === "Enter") doLogin(); });
 
-    $("btnQuickStop").onclick = () => tapKey(3, null, false);
+    $("btnQuickStop").onclick = () => {
+      if (state.safeMoveRunning) cancelSafeMove();
+      tapKey(3, null, false);
+    };
     $("btnBannerClearAlarm").onclick = () => tapKey(6, null, false);
+    if ($("btnCancelSafeMove")) $("btnCancelSafeMove").onclick = cancelSafeMove;
+    if ($("btnModalCancelSafe")) $("btnModalCancelSafe").onclick = () => { closeModal("modalSafePos"); cancelSafeMove(); };
     $("btnReleaseAll").onclick = releaseAllKeys;
 
     // Dedicated Fn HOLD button (multitouch safe!)
     const btnFn = $("btnFnHold");
     btnFn.addEventListener("pointerdown", (e) => {
       e.preventDefault();
+      btnFn._pid = e.pointerId;
       try { btnFn.setPointerCapture(e.pointerId); } catch (_) {}
       setFnHold(true);
     });
     const endFnHold = (e) => {
+      if (btnFn._pid !== undefined && e.pointerId !== btnFn._pid) return;
+      btnFn._pid = undefined;
       e.preventDefault();
       setFnHold(false);
     };
@@ -1088,43 +1254,63 @@
     btnFn.addEventListener("pointercancel", endFnHold);
     btnFn.addEventListener("lostpointercapture", endFnHold);
 
-    // One-shot tap buttons (supports pointerdown while holding Fn on multitouch!)
+    // One-shot tap buttons: fire on pointerdown for instant hardware-remote feel (keep Start on click for safety)
     document.querySelectorAll("[data-tap]").forEach((btn) => {
       const idx = Number(btn.dataset.tap);
       const needFn = btn.dataset.needFn === "1";
       const confirmKind = btn.dataset.confirm || null;
-      if (needFn) {
-        // Use pointerdown so second finger works immediately while first finger holds Fn!
+      if (confirmKind === "start") {
+        btn.addEventListener("click", () => tapKey(idx, confirmKind, needFn));
+      } else {
         btn.addEventListener("pointerdown", (e) => {
           e.preventDefault();
-          tapKey(idx, confirmKind, true);
+          tapKey(idx, confirmKind, needFn);
         });
-      } else {
-        btn.addEventListener("click", () => tapKey(idx, confirmKind, false));
       }
     });
 
-    // Toggle buttons (Fast=27, Step=31)
-    document.querySelectorAll("[data-toggle]").forEach((btn) => {
-      btn.addEventListener("click", () => toggleKey(Number(btn.dataset.toggle)));
+    // Press-and-hold Modifier buttons (Fast=27, Step=31) — works multitouch alongside Jog arrows!
+    document.querySelectorAll("[data-mod-hold]").forEach((btn) => {
+      const idx = Number(btn.dataset.modHold);
+      btn.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        btn._pid = e.pointerId;
+        try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+        setModHold(idx, true, btn);
+      });
+      const endMod = (e) => {
+        if (btn._pid !== undefined && e.pointerId !== btn._pid) return;
+        btn._pid = undefined;
+        e.preventDefault();
+        setModHold(idx, false, btn);
+      };
+      btn.addEventListener("pointerup", endMod);
+      btn.addEventListener("pointercancel", endMod);
+      btn.addEventListener("lostpointercapture", endMod);
     });
 
-    // Hold buttons (Jog X/Y/Z, Forward, Lookback)
+    // Hold buttons (Jog X/Y/Z, Back, Forward) — multitouch isolated per pointerId!
     document.querySelectorAll("[data-hold]").forEach((btn) => {
       const idx = Number(btn.dataset.hold);
       btn.addEventListener("pointerdown", (e) => {
         e.preventDefault();
+        btn._pid = e.pointerId;
         try { btn.setPointerCapture(e.pointerId); } catch (_) {}
         startHold(idx, btn);
       });
-      const endFn = (e) => { e.preventDefault(); stopHold(); };
+      const endFn = (e) => {
+        if (btn._pid !== undefined && e.pointerId !== btn._pid) return;
+        btn._pid = undefined;
+        e.preventDefault();
+        stopHold(idx);
+      };
       btn.addEventListener("pointerup", endFn);
       btn.addEventListener("pointercancel", endFn);
       btn.addEventListener("lostpointercapture", endFn);
     });
 
-    window.addEventListener("blur", () => { stopHold(); setFnHold(false); });
-    document.addEventListener("visibilitychange", () => { if (document.hidden) { stopHold(); setFnHold(false); } });
+    window.addEventListener("blur", () => { stopHold(); setModHold(27, false); setModHold(31, false); setFnHold(false); });
+    document.addEventListener("visibilitychange", () => { if (document.hidden) { stopHold(); setModHold(27, false); setModHold(31, false); setFnHold(false); } });
 
     // Bottom Navigation
     document.querySelectorAll(".nav-btn").forEach((btn) => {
@@ -1273,13 +1459,11 @@
       if (fTab) fTab.click();
     };
 
-    // Placeholder buttons (Về Điểm An Toàn & Tạo hình) — added ready for next phase activation
+    // Active Safe Point Auto-Move buttons (3 corners)
     document.querySelectorAll("[data-safepos]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        haptic(20);
-        showToast("🛡 " + btn.dataset.safepos + ": Nút đã sẵn sàng — sẽ cấu hình tọa độ ở bước tiếp theo!");
-      });
+      btn.addEventListener("click", () => triggerSafeMove(btn.dataset.safepos));
     });
+    // Placeholder buttons (Tạo hình) — ready for next phase activation
     document.querySelectorAll("[data-shape]").forEach((btn) => {
       btn.addEventListener("click", () => {
         haptic(20);
