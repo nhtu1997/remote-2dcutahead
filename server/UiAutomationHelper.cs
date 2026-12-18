@@ -437,6 +437,53 @@ namespace CncRemoteServer
             return t.hasAlarm || t.state == 6;
         }
 
+        private static bool DismissHomeSettingIfOpenUnsafe()
+        {
+            AutomationElement dlg = WaitForWindow("Home setting", 220);
+            if (dlg == null) return false;
+            try
+            {
+                int hwndInt = dlg.Current.NativeWindowHandle;
+                if (hwndInt != 0) NativeWin.SetForegroundWindow(new IntPtr(hwndInt));
+                Thread.Sleep(80);
+            }
+            catch { }
+            AutomationElement exitBtn = FindByExactName(dlg, "Exit");
+            if (exitBtn != null) ClickElement(exitBtn);
+            else
+            {
+                System.Windows.Rect dr = dlg.Current.BoundingRectangle;
+                if (dr.Width > 200 && dr.Height > 200)
+                    ClickAt((int)dr.Left + 555, (int)dr.Top + 398);
+            }
+            // Wait up to 1.5s for Home setting modal to fully close so OperationPanel behind it accepts clicks
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 1500)
+            {
+                if (WaitForWindow("Home setting", 100) == null) break;
+                Thread.Sleep(80);
+            }
+            Console.WriteLine("[RO] Closed pre-opened Home setting dialog (clicked Exit) before Jogging");
+            return true;
+        }
+
+        private static void FocusAutomationWindow(AutomationElement dlg)
+        {
+            if (dlg == null) return;
+            try
+            {
+                int hwndInt = dlg.Current.NativeWindowHandle;
+                if (hwndInt != 0)
+                {
+                    IntPtr h = new IntPtr(hwndInt);
+                    if (NativeWin.IsIconic(h)) NativeWin.ShowWindow(h, NativeWin.SW_RESTORE);
+                    NativeWin.SetForegroundWindow(h);
+                    Thread.Sleep(80);
+                }
+            }
+            catch { }
+        }
+
         private static void StopHomeOriginDialogUnsafe()
         {
             AutomationElement dlg = WaitForWindow("Home setting", 250);
@@ -523,6 +570,12 @@ namespace CncRemoteServer
                         {
                             SetSafeMoveStatus("❌ Không tìm thấy cửa sổ 2DCutAhead2.0", true);
                             return;
+                        }
+                        // If 2DCutAhead auto-opened "Home setting" on startup, close it first so OperationPanel behind it isn't blocked!
+                        if (DismissHomeSettingIfOpenUnsafe())
+                        {
+                            SetSafeMoveStatus("🏠 Đã đóng tạm Home setting — chuẩn bị chạy về Điểm RO...", false);
+                            FastFocus2DCut(out winRect);
                         }
                         SetCheckboxDirectUnsafe(winRect, 31, false);
                         SetCheckboxDirectUnsafe(winRect, 27, false);
@@ -652,7 +705,8 @@ namespace CncRemoteServer
                         }
                         else
                         {
-                            Thread.Sleep(180);
+                            FocusAutomationWindow(dlg);
+                            Thread.Sleep(150);
                             AutomationElement startBtn = FindByExactName(dlg, "Start origin");
                             if (startBtn != null)
                             {
@@ -752,12 +806,14 @@ namespace CncRemoteServer
             TelemetrySnapshot init = getTelemetry();
             if (init == null || !init.modbusOnline)
                 return Fail("Chưa đọc được tọa độ Modbus từ 2DCutAhead2.0 — không thể chạy tự động!");
-            if (init.hasAlarm || init.state == 3 || init.state == 6)
+            bool allow20021 = (targetKey == "ro");
+            if (HasSeriousAlarm(init, allow20021))
                 return Fail("Máy đang có báo động/lỗi — hãy Xóa lỗi trước khi về Điểm An Toàn!");
 
             // Allow Safe Move when Ready (state=4) OR Stopped in BreakPoint / Editable mode (mode=7 or stoppedEditable)!
+            // Also allow RO move on cold boot if the ONLY alarm is #20021 (unhomed)!
             bool isStopped = (getIsStoppedEditable != null && getIsStoppedEditable());
-            bool canMove = (init.state == 4) || (init.state == 5 && (init.mode == 7 || isStopped));
+            bool canMove = (init.state == 4) || (init.state == 5 && (init.mode == 7 || isStopped)) || (allow20021 && IsOnlyUnhomed20021(init));
             if (!canMove)
                 return Fail("Máy đang chạy hoặc tạm dừng cắt dở (" + init.stateName + ") — hãy bấm Dừng (Stop) trước!");
 
@@ -775,7 +831,7 @@ namespace CncRemoteServer
 
             Thread worker = new Thread(new ThreadStart(delegate
             {
-                RunSafeMoveWorker(label, targetX, targetY, getTelemetry);
+                RunSafeMoveWorker(label, targetX, targetY, getTelemetry, allow20021);
             }));
             worker.IsBackground = true;
             worker.Start();
@@ -783,7 +839,7 @@ namespace CncRemoteServer
             return Ok("Bắt đầu chạy về " + label + " (X:" + targetX.ToString("0") + ", Y:" + targetY.ToString("0") + ")");
         }
 
-        private static void RunSafeMoveWorker(string label, double targetX, double targetY, Func<TelemetrySnapshot> getTelemetry)
+        private static void RunSafeMoveWorker(string label, double targetX, double targetY, Func<TelemetrySnapshot> getTelemetry, bool allowUnhomed20021)
         {
             bool turnedFastOn = false;
             try
@@ -797,6 +853,11 @@ namespace CncRemoteServer
                         SetSafeMoveStatus("❌ Không tìm thấy cửa sổ 2DCutAhead2.0", true);
                         return;
                     }
+                    // Dismiss pre-opened Home setting modal if present so Jog panel behind it can be clicked
+                    if (DismissHomeSettingIfOpenUnsafe())
+                    {
+                        FastFocus2DCut(out winRect);
+                    }
                     // Ensure Step is OFF so continuous Jog works smoothly
                     SetCheckboxDirectUnsafe(winRect, 31, false);
                     SetCheckboxDirectUnsafe(winRect, 27, false);
@@ -807,7 +868,7 @@ namespace CncRemoteServer
                 if (t0 != null && t0.z < -0.5)
                 {
                     SetSafeMoveStatus("⬆ Đang nâng trục Z lên mức an toàn (hiện tại Z:" + t0.z.ToString("0.1") + ")...", false);
-                    string zErr = MoveAxisClosedLoop("Z", 0.0, 22, 30, 0.35, 0.0, 12000, false, getTelemetry, out turnedFastOn);
+                    string zErr = MoveAxisClosedLoop("Z", 0.0, 22, 30, 0.35, 0.0, 12000, false, getTelemetry, out turnedFastOn, allowUnhomed20021);
                     if (zErr != null)
                     {
                         SetSafeMoveStatus("⏹ " + zErr, true);
@@ -817,7 +878,7 @@ namespace CncRemoteServer
 
                 // STEP 2: Move X axis to targetX
                 SetSafeMoveStatus("↔ Đang chạy trục X về " + targetX.ToString("0.0") + "...", false);
-                string xErr = MoveAxisClosedLoop("X", targetX, 26, 24, 3.0, 180.0, 30000, true, getTelemetry, out turnedFastOn);
+                string xErr = MoveAxisClosedLoop("X", targetX, 26, 24, 3.0, 180.0, 30000, true, getTelemetry, out turnedFastOn, allowUnhomed20021);
                 if (xErr != null)
                 {
                     SetSafeMoveStatus("⏹ " + xErr, true);
@@ -826,7 +887,7 @@ namespace CncRemoteServer
 
                 // STEP 3: Move Y axis to targetY
                 SetSafeMoveStatus("↕ Đang chạy trục Y về " + targetY.ToString("0.0") + "...", false);
-                string yErr = MoveAxisClosedLoop("Y", targetY, 21, 29, 3.0, 200.0, 45000, true, getTelemetry, out turnedFastOn);
+                string yErr = MoveAxisClosedLoop("Y", targetY, 21, 29, 3.0, 200.0, 45000, true, getTelemetry, out turnedFastOn, allowUnhomed20021);
                 if (yErr != null)
                 {
                     SetSafeMoveStatus("⏹ " + yErr, true);
