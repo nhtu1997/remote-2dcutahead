@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "1.1.1";
+  const APP_VERSION = "1.2.0";
   const isAndroid = typeof window.AndroidBridge !== "undefined";
 
   const state = {
@@ -721,12 +721,19 @@
       actions.className = "file-actions";
 
       if (!it.isDir) {
+        const btnLoad = document.createElement("button");
+        btnLoad.className = "btn btn-primary btn-sm";
+        btnLoad.textContent = "📥 Nạp";
+        btnLoad.onclick = () => runWorkflow("import-file", { path: it.relPath });
+        actions.appendChild(btnLoad);
+
         const btnCopy = document.createElement("button");
         btnCopy.className = "btn btn-secondary btn-sm";
-        btnCopy.textContent = "📋 Copy";
+        btnCopy.textContent = "📋";
+        btnCopy.title = "Copy đường dẫn";
         btnCopy.onclick = async () => {
           const r = await apiJson("/api/files/copy-path", { path: it.relPath });
-          if (r.ok) showToast("Đã copy đường dẫn vào PC! Qua tab Màn hình bấm Ctrl+O → Ctrl+V");
+          if (r.ok) showToast("Đã copy đường dẫn vào PC!");
         };
         actions.appendChild(btnCopy);
       }
@@ -778,17 +785,28 @@
       card.innerHTML =
         '<div class="steel-title">🔥 ' + escapeHtml(it.displayName) + '</div>' +
         '<div class="steel-meta">' + escapeHtml(it.modified) + '</div>';
-      const btn = document.createElement("button");
-      btn.className = "btn btn-primary btn-sm btn-block";
-      btn.textContent = "📋 Chọn thép (Copy)";
-      btn.onclick = async () => {
-        haptic(25);
+      const actRow = document.createElement("div");
+      actRow.className = "steel-actions";
+
+      const btnImport = document.createElement("button");
+      btnImport.className = "btn btn-primary btn-sm";
+      btnImport.style.flex = "1";
+      btnImport.textContent = "🔥 Nạp ngay";
+      btnImport.onclick = () => runWorkflow("import-steel", { name: it.name });
+
+      const btnCopy = document.createElement("button");
+      btnCopy.className = "btn btn-secondary btn-sm";
+      btnCopy.textContent = "📋";
+      btnCopy.title = "Copy đường dẫn";
+      btnCopy.onclick = async () => {
+        haptic(20);
         const r = await apiJson("/api/process-files/copy-path", { name: it.name });
-        if (r.ok) {
-          showToast("Đã copy thông số: " + it.displayName + " → Vào Layer → Import → Ctrl+V!");
-        }
+        if (r.ok) showToast("Đã copy đường dẫn: " + it.displayName);
       };
-      card.appendChild(btn);
+
+      actRow.appendChild(btnImport);
+      actRow.appendChild(btnCopy);
+      card.appendChild(actRow);
       el.appendChild(card);
     });
   }
@@ -821,6 +839,32 @@
     $("fileInput").value = "";
     loadFiles();
     setTimeout(() => st.classList.add("hidden"), 4000);
+  }
+
+  // ==================== 1-TAP WORKFLOW AUTOMATION ====================
+  async function runWorkflow(action, params) {
+    haptic(25);
+    showToast("⏳ Đang thực hiện trên 2DCutAhead2.0...");
+    try {
+      const payload = Object.assign({ action }, params || {});
+      const r = await apiJson("/api/workflow", payload);
+      if (r.ok) showToast("✅ " + (r.message || "Hoàn tất!"));
+      else showToast("❌ " + (r.error || "Thao tác thất bại"));
+      return r;
+    } catch (e) {
+      showToast("❌ Lỗi: " + e.message);
+      return { ok: false };
+    }
+  }
+
+  function openModal(id) {
+    const el = $(id);
+    if (el) el.classList.remove("hidden");
+  }
+
+  function closeModal(id) {
+    const el = $(id);
+    if (el) el.classList.add("hidden");
   }
 
   // ==================== SETTINGS & GITHUB UPDATE ====================
@@ -1139,6 +1183,80 @@
       showToast("Đã xóa lịch sử thông báo");
     };
     $("btnRefreshLogs").onclick = loadLogs;
+
+    // Workflow modals & buttons
+    document.querySelectorAll("[data-open-modal]").forEach((btn) => {
+      btn.addEventListener("click", () => openModal(btn.dataset.openModal));
+    });
+    document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+      btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
+    });
+    ["modalZeroRef", "modalScale", "modalTransform", "modalEdge", "modalOrigin"].forEach((mid) => {
+      const m = $(mid);
+      if (m) m.addEventListener("click", (e) => { if (e.target === m) closeModal(mid); });
+    });
+
+    $("btnWfNew").onclick = () => runWorkflow("new");
+    $("btnWfLayer").onclick = () => runWorkflow("open-layer");
+    $("btnCtrlMotorEnable").onclick = () => runWorkflow("motor-enable");
+    $("btnWfGoFiles").onclick = () => {
+      const fTab = document.querySelector('.nav-btn[data-tab="files"]');
+      if (fTab) fTab.click();
+    };
+
+    // Zero Ref 9 points
+    document.querySelectorAll("[data-zeroref]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        closeModal("modalZeroRef");
+        await runWorkflow("zero-ref", { position: btn.dataset.zeroref, openOnly: false });
+      });
+    });
+    $("btnZeroRefOpenOnly").onclick = async () => {
+      closeModal("modalZeroRef");
+      await runWorkflow("zero-ref", { openOnly: true });
+    };
+
+    // Scale
+    $("btnScaleOpenOnly").onclick = async () => {
+      closeModal("modalScale");
+      await runWorkflow("scale", { openOnly: true });
+    };
+    $("btnScaleApply").onclick = async () => {
+      const w = $("inpScaleW").value.trim();
+      const h = $("inpScaleH").value.trim();
+      const toggleLock = $("chkScaleToggleLock").checked;
+      const center = $("selScaleCenter").value;
+      if (!w && !h) { showToast("Hãy nhập ít nhất chiều rộng X hoặc chiều cao Y"); return; }
+      closeModal("modalScale");
+      await runWorkflow("scale", { width: w, height: h, toggleLock, center, openOnly: false });
+    };
+
+    // Transform
+    document.querySelectorAll("[data-transform]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await runWorkflow("transform", { op: btn.dataset.transform });
+      });
+    });
+
+    // Edge Detect
+    document.querySelectorAll("[data-edge]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await runWorkflow("edge-detect", { mode: btn.dataset.edge });
+      });
+    });
+
+    // Return Origin
+    document.querySelectorAll("[data-origin]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await runWorkflow("return-origin", { mode: btn.dataset.origin });
+      });
+    });
+    $("btnOriginStartAll").onclick = async () => {
+      const ok = await showConfirm("Xác nhận Về gốc máy (Return Origin)", "Các trục X/Y/Z/F sẽ tự động di chuyển về gốc máy. Bạn chắc chắn không có vật cản?");
+      if (!ok) return;
+      closeModal("modalOrigin");
+      await runWorkflow("return-origin", { mode: "start_all" });
+    };
 
     // Settings
     $("cfgConfirmStart").addEventListener("change", () => {

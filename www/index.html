@@ -119,9 +119,19 @@
             <button class="pk pk-slate" id="btnToggleStep" data-toggle="31">📏 Bước<small>Step</small></button>
           </div>
         </div>
+
+        <!-- Quick CNC Setup Strip (from real workshop cutting log) -->
+        <div class="card quick-cnc-strip">
+          <div class="card-title">Thao tác CNC trên phần mềm</div>
+          <div class="quick-cnc-grid">
+            <button class="btn btn-secondary btn-sm" data-open-modal="modalOrigin">🏠 Về gốc máy<br><small>Return Origin</small></button>
+            <button class="btn btn-secondary btn-sm" data-open-modal="modalEdge">📐 Chế độ Tìm cạnh<br><small>Auto / Tay / Tròn</small></button>
+            <button class="btn btn-secondary btn-sm" id="btnCtrlMotorEnable">⚡ Bật Motor<br><small>Motor Enable</small></button>
+          </div>
+        </div>
       </section>
 
-      <!-- TAB 2: LIVE SCREEN 60FPS MJPEG (2DCutAhead2.0 WINDOW ONLY) -->
+      <!-- TAB 2: LIVE SCREEN 60FPS MJPEG + 1-TAP CAD WORKFLOW -->
       <section id="tab-screen" class="tab-page">
         <div class="card screen-toolbar">
           <div class="toolbar-row">
@@ -151,7 +161,7 @@
         </div>
 
         <div id="adminWarning" class="warn-box hidden">
-          ⚠️ Server chưa chạy quyền Administrator — hãy đóng và chạy lại <code>Start_Server.bat</code> để click chuột vào 2DCutAhead2.0.
+          ⚠️ Server chưa chạy quyền Administrator — hãy đóng và chạy lại <code>Start_Server.bat</code> để click chuột &amp; tự động hóa CAD.
         </div>
 
         <div class="screen-stage" id="screenStage">
@@ -164,12 +174,26 @@
           <button id="btnExitFullscreen" class="btn-exit-fs hidden">✕ Thoát phóng to</button>
         </div>
 
+        <!-- 1-TAP CAD WORKFLOW PANEL -->
         <div class="card">
-          <div class="card-title">Phím tắt thao tác nhanh trên 2DCutAhead</div>
+          <div class="card-title">Quy trình cắt chuẩn (1 chạm tự động trên 2DCutAhead)</div>
+          <div class="workflow-grid">
+            <button class="wf-btn" id="btnWfNew">🆕 Tạo mới<small>New</small></button>
+            <button class="wf-btn" data-open-modal="modalZeroRef">🎯 Gốc Zero Ref<small>9 vị trí gốc</small></button>
+            <button class="wf-btn" data-open-modal="modalScale">📏 Scale kích thước<small>Rộng × Cao + Khóa</small></button>
+            <button class="wf-btn" data-open-modal="modalTransform">🔄 Xoay / Lật<small>45° / 90° / 180°</small></button>
+            <button class="wf-btn" data-open-modal="modalEdge">📐 Edge Detect<small>Auto / P1-P2 / Tròn</small></button>
+            <button class="wf-btn" data-open-modal="modalOrigin">🏠 Return Origin<small>Về gốc X/Y/Z/F</small></button>
+            <button class="wf-btn" id="btnWfLayer">🔥 Mở Layer<small>Thông số cắt</small></button>
+            <button class="wf-btn" id="btnWfGoFiles">📂 Chọn Bản vẽ/Thép<small>Nạp 1 chạm</small></button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Phím tắt &amp; Cuộn nhanh</div>
           <div class="hotkey-row">
-            <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+N">🆕 Tạo mới</button>
-            <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+O">📂 Mở (Ctrl+O)</button>
-            <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+V">📋 Dán (Ctrl+V)</button>
+            <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+O">📂 Ctrl+O</button>
+            <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+A">☑ Chọn hết</button>
             <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+Z">↩ Hoàn tác</button>
             <button class="btn btn-secondary btn-sm" data-hotkey="ENTER">↵ Enter</button>
             <button class="btn btn-secondary btn-sm" data-hotkey="ESC">Esc</button>
@@ -178,7 +202,7 @@
             <button class="btn btn-secondary btn-sm" id="btnWheelDown">🔍 Zoom -</button>
           </div>
           <div class="text-send-row">
-            <input id="inpRemoteText" type="text" placeholder="Nhập kích thước / góc xoay rồi bấm Gửi..." />
+            <input id="inpRemoteText" type="text" placeholder="Gõ số hoặc văn bản gửi lên PC..." />
             <button id="btnSendText" class="btn btn-primary btn-sm">Gửi phím</button>
           </div>
         </div>
@@ -200,7 +224,7 @@
 
           <div class="upload-box">
             <input id="fileInput" type="file" multiple accept=".dxf,.nc,.nsp,.txt,.lxd,.plt,.ngc,.dwg,*/*" class="hidden" />
-            <button id="btnPickUpload" class="btn btn-primary btn-block">⬆ Chọn &amp; Tải bản vẽ lên máy CNC</button>
+            <button id="btnPickUpload" class="btn btn-primary btn-block">⬆ Chọn &amp; Tải bản vẽ từ điện thoại lên CNC</button>
             <div id="uploadStatus" class="upload-status hidden"></div>
           </div>
 
@@ -218,15 +242,15 @@
         <!-- SUBTAB B: STEEL THICKNESS / PROCESS PARAMETERS -->
         <div id="subtab-steel" class="card hidden">
           <div class="card-header-row">
-            <span class="card-title">Thông số cắt thép (.H6PTools)</span>
+            <span class="card-title">Chọn độ dày thép → Tự nạp Layer</span>
             <button id="btnRefreshSteel" class="btn btn-secondary btn-sm">↻ Tải lại</button>
           </div>
           <div class="info-note" style="margin-top:0;margin-bottom:8px;">
             Thư mục: <code id="lblSteelRoot">D:\SAT OXY\...\OXY</code><br>
-            Bấm <strong>Chọn thép</strong> để copy đường dẫn sẵn lên PC → qua tab <strong>Màn hình</strong> mở <em>Layer → Import → Ctrl+V → Enter</em>.
+            Bấm <strong>🔥 Nạp ngay</strong> để PC tự động mở <em>Layer → Import → chọn thép → OK</em>!
           </div>
           <div class="file-search-row">
-            <input id="inpSteelSearch" type="text" placeholder="Tìm độ dày (vd: 6mm, 10mm, 20ly)..." />
+            <input id="inpSteelSearch" type="text" placeholder="Tìm độ dày (vd: 6mm, 12mm, 20ly)..." />
           </div>
           <div id="steelList" class="steel-grid"></div>
         </div>
@@ -315,7 +339,7 @@
         <div class="card">
           <div class="card-title">Cập nhật App Android từ GitHub</div>
           <div class="info-note">
-            Phiên bản hiện tại: <strong id="lblAppVersion">v1.1.0</strong>
+            Phiên bản hiện tại: <strong id="lblAppVersion">v1.2.0</strong>
             <span id="lblPlatformTag" class="badge">Web</span>
           </div>
           <div class="form-group">
@@ -338,6 +362,137 @@
       <button class="nav-btn" data-tab="alerts"><span>🔔</span><small>Thông báo</small><em id="alertBadge" class="nav-badge hidden">0</em></button>
       <button class="nav-btn" data-tab="settings"><span>⚙</span><small>Cài đặt</small></button>
     </nav>
+  </div>
+
+  <!-- ========== WORKFLOW MODALS ========== -->
+
+  <!-- MODAL: ZERO REFERENCE (9 POINTS) -->
+  <div id="modalZeroRef" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3>🎯 Chọn gốc Zero Reference</h3>
+      <p>Chọn vị trí đầu cắt tương đối với bản vẽ (tự bấm OK trên 2DCutAhead):</p>
+      <div class="pos9-grid">
+        <button class="btn btn-secondary btn-sm" data-zeroref="Top Left">↖ Trên-Trái</button>
+        <button class="btn btn-secondary btn-sm" data-zeroref="Top">⬆ Trên</button>
+        <button class="btn btn-secondary btn-sm" data-zeroref="Top Right">↗ Trên-Phải</button>
+        <button class="btn btn-secondary btn-sm" data-zeroref="Left">⬅ Trái</button>
+        <button class="btn btn-secondary btn-sm" data-zeroref="Center">⌖ Giữa</button>
+        <button class="btn btn-secondary btn-sm" data-zeroref="Right">➡ Phải</button>
+        <button class="btn btn-secondary btn-sm" data-zeroref="Bottom Left">↙ Dưới-Trái</button>
+        <button class="btn btn-secondary btn-sm" data-zeroref="Bottom">⬇ Dưới</button>
+        <button class="btn btn-secondary btn-sm" data-zeroref="Bottom Right">↘ Dưới-Phải</button>
+      </div>
+      <div class="modal-actions" style="margin-top:12px;">
+        <button class="btn btn-secondary btn-sm" id="btnZeroRefOpenOnly">Chỉ mở hộp thoại</button>
+        <button class="btn btn-danger btn-sm" data-close-modal="modalZeroRef">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: SCALE (MODIFY SIZE + ASPECT LOCK) -->
+  <div id="modalScale" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3>📏 Scale — Đổi kích thước bản vẽ</h3>
+      <div class="scale-inputs">
+        <div class="form-group">
+          <label>Chiều rộng X (mm)</label>
+          <input id="inpScaleW" type="text" inputmode="decimal" placeholder="vd: 150" />
+        </div>
+        <div class="form-group">
+          <label>Chiều cao Y (mm)</label>
+          <input id="inpScaleH" type="text" inputmode="decimal" placeholder="vd: 200" />
+        </div>
+      </div>
+      <label class="switch-row">
+        <span>🔓 Bấm đổi ổ khóa tỷ lệ (Mở/Khóa tự do)</span>
+        <input id="chkScaleToggleLock" type="checkbox" />
+      </label>
+      <div class="form-group">
+        <label>Tâm phóng to/thu nhỏ (Scale Center)</label>
+        <select id="selScaleCenter" class="select-sm" style="width:100%;padding:9px;">
+          <option value="">Giữ nguyên mặc định</option>
+          <option value="Top Left">Top Left (Trên-Trái)</option>
+          <option value="Top">Top (Trên)</option>
+          <option value="Top Right">Top Right (Trên-Phải)</option>
+          <option value="Left">Left (Trái)</option>
+          <option value="Center">Center (Giữa)</option>
+          <option value="Right">Right (Phải)</option>
+          <option value="Bottom Left">Bottom Left (Dưới-Trái)</option>
+          <option value="Bottom">Bottom (Dưới)</option>
+          <option value="Bottom Right" selected>Bottom Right (Dưới-Phải)</option>
+        </select>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-secondary btn-sm" id="btnScaleOpenOnly">Chỉ mở bảng</button>
+        <button class="btn btn-primary btn-sm" id="btnScaleApply">✔ Áp dụng Scale</button>
+        <button class="btn btn-danger btn-sm" data-close-modal="modalScale">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: TRANSFORM (ROTATE / FLIP) -->
+  <div id="modalTransform" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3>🔄 Transform — Xoay &amp; Lật hình</h3>
+      <div class="pos9-grid">
+        <button class="btn btn-secondary btn-sm" data-transform="flip_h">⇄ Lật ngang</button>
+        <button class="btn btn-secondary btn-sm" data-transform="flip_v">⇅ Lật dọc</button>
+        <button class="btn btn-secondary btn-sm" data-transform="flip">⤢ Lật chéo</button>
+        <button class="btn btn-primary btn-sm" data-transform="rot_ccw45">↺ Trái 45°</button>
+        <button class="btn btn-primary btn-sm" data-transform="rot_cw45">↻ Phải 45°</button>
+        <button class="btn btn-primary btn-sm" data-transform="rot_180">⟳ Xoay 180°</button>
+        <button class="btn btn-primary btn-sm" data-transform="rot_ccw90">↺ Trái 90°</button>
+        <button class="btn btn-primary btn-sm" data-transform="rot_cw90">↻ Phải 90°</button>
+        <button class="btn btn-secondary btn-sm" data-transform="rot_custom">⚙ Xoay góc...</button>
+      </div>
+      <div class="modal-actions" style="margin-top:12px;">
+        <button class="btn btn-danger btn-sm" data-close-modal="modalTransform">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: EDGE DETECTION -->
+  <div id="modalEdge" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3>📐 Edge Detection — Tìm cạnh &amp; Định tâm</h3>
+      <div class="card-title" style="margin-bottom:6px;">1. Chọn chế độ trên thanh CNC</div>
+      <div class="edge-grid">
+        <button class="btn btn-primary btn-sm" data-edge="auto">🤖 Auto FindEdge</button>
+        <button class="btn btn-primary btn-sm" data-edge="manual">✋ Manual FindEdge</button>
+        <button class="btn btn-primary btn-sm" data-edge="disc">⭕ Định tâm tròn (Disc)</button>
+        <button class="btn btn-danger btn-sm" data-edge="clear_angle">🗑 Xóa góc tìm cạnh</button>
+      </div>
+      <div class="card-title" style="margin:12px 0 6px;">2. Thao tác hộp thoại đang mở</div>
+      <div class="pos9-grid">
+        <button class="btn btn-secondary btn-sm" data-edge="p1">📍 Điểm P1</button>
+        <button class="btn btn-secondary btn-sm" data-edge="p2">📍 Điểm P2</button>
+        <button class="btn btn-primary btn-sm" data-edge="complete">✔ Complete</button>
+        <button class="btn btn-primary btn-sm" data-edge="start">▶ Start Edge</button>
+        <button class="btn btn-secondary btn-sm" data-edge="save">💾 Save</button>
+        <button class="btn btn-danger btn-sm" data-edge="stop">⏹ Stop</button>
+      </div>
+      <div class="modal-actions" style="margin-top:12px;">
+        <button class="btn btn-secondary btn-sm" data-edge="cancel">Đóng hộp thoại PC</button>
+        <button class="btn btn-danger btn-sm" data-close-modal="modalEdge">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: RETURN ORIGIN (HOME SETTING) -->
+  <div id="modalOrigin" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3>🏠 Return Origin — Về gốc máy (X/Y/Z/F)</h3>
+      <p>Mở bảng Home setting trên 2DCutAhead2.0 hoặc cho máy chạy về gốc tự động:</p>
+      <div class="edge-grid">
+        <button class="btn btn-secondary btn-sm" data-origin="open">📂 Mở bảng Home</button>
+        <button class="btn btn-primary btn-sm" id="btnOriginStartAll">▶ Bắt đầu về gốc</button>
+        <button class="btn btn-danger btn-sm" data-origin="stop">⏹ Dừng về gốc</button>
+        <button class="btn btn-secondary btn-sm" data-origin="exit">✕ Đóng bảng Home</button>
+      </div>
+      <div class="modal-actions" style="margin-top:12px;">
+        <button class="btn btn-danger btn-sm" data-close-modal="modalOrigin">Đóng</button>
+      </div>
+    </div>
   </div>
 
   <!-- TOAST -->

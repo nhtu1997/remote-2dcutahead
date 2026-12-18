@@ -257,6 +257,35 @@ html, body {
 .jog-section { margin-top: 6px; }
 .pk-spacer { min-height: 58px; }
 
+/* QUICK CNC & WORKFLOW GRIDS */
+.quick-cnc-strip { margin-top: 10px; max-width: 460px; margin-left: auto; margin-right: auto; }
+.quick-cnc-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
+.quick-cnc-grid .btn { padding: 8px 4px; line-height: 1.25; }
+.quick-cnc-grid small { font-size: 10px; color: var(--muted); font-weight: 500; }
+
+.workflow-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; }
+.wf-btn {
+  background: var(--surface2);
+  border: 1px solid #394b5e;
+  color: var(--text);
+  border-radius: 10px;
+  padding: 9px 8px;
+  font-size: 13px;
+  font-weight: 700;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  cursor: pointer;
+}
+.wf-btn small { font-size: 10px; color: var(--muted); font-weight: 500; }
+.wf-btn:active { background: var(--primary); border-color: #60a5fa; }
+
+.pos9-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+.edge-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; }
+.scale-inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.steel-actions { display: flex; gap: 5px; }
+
 /* LIVE SCREEN */
 .screen-toolbar { padding: 9px; }
 .toolbar-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 6px; }

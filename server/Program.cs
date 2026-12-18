@@ -127,7 +127,7 @@ namespace CncRemoteServer
 
     class Program
     {
-        public const string SERVER_VERSION = "1.1.1";
+        public const string SERVER_VERSION = "1.2.0";
 
         static string BaseDir;
         static string WwwDir;
@@ -1571,6 +1571,30 @@ namespace CncRemoteServer
                     sta.Start();
                     sta.Join(1000);
                     WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "fullPath", full } });
+                    return;
+                }
+
+                // ---- Workflow Automation (CAD / Layer / Edge / Origin) ----
+                if (path == "/api/workflow" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    string action = GetStr(body, "action", "");
+                    if (action == "import-file")
+                    {
+                        string rel = GetStr(body, "path", "");
+                        string full = ResolveSafePath(rel);
+                        if (full == null) { res.StatusCode = 400; WriteJson(res, Err("Đường dẫn file không hợp lệ")); return; }
+                        body["fullPath"] = full;
+                    }
+                    else if (action == "import-steel")
+                    {
+                        string name = SanitizeFileName(GetStr(body, "name", ""));
+                        string root = Path.GetFullPath(Config.processDir ?? "");
+                        string full = Path.GetFullPath(Path.Combine(root, name));
+                        if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) { res.StatusCode = 400; WriteJson(res, Err("File thông số không hợp lệ")); return; }
+                        body["fullPath"] = full;
+                    }
+                    WriteJson(res, UiBot.Execute(action, body));
                     return;
                 }
 
