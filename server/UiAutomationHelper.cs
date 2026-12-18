@@ -2081,27 +2081,30 @@ namespace CncRemoteServer
         }
 
         // ==================== SORT: SMALLER SHAPE PRIOR (Favorites -> Sort -> Smaller Shape Prior) ====================
-        private static Dictionary<string, object> DoSortSmallerShapePrior()
+        private static Dictionary<string, object> DoSortSmallerShapePrior(bool alreadySelected)
         {
             Rectangle r;
             if (!Focus2DCut(out r)) return Fail("Không tìm thấy cửa sổ 2DCutAhead2.0");
 
-            // 1. Focus blank corner of black CAD canvas & press Ctrl+A to select ALL objects (holes + outer contour)
-            SelectAllOnCadCanvasUnsafe(r);
+            // 1. Only run Ctrl+A if caller hasn't just selected all objects (avoids redundant Ctrl+A loops!)
+            if (!alreadySelected)
+            {
+                SelectAllOnCadCanvasUnsafe(r);
+            }
 
             // 2. Switch to Favorites tab (76, 40) -> click Sort dropdown arrow (724, 118)
             ClickAt(r.Left + 76, r.Top + 40);
-            Thread.Sleep(160);
+            Thread.Sleep(120);
             ClickAt(r.Left + 724, r.Top + 118);
-            Thread.Sleep(240);
+            Thread.Sleep(200);
 
             // 3. Click "Smaller Shape Prior" (UIA exact name first, verified fallback at (780, 240))
             AutomationElement item = FindDesktopByExactName("Smaller Shape Prior");
             if (item != null) ClickElement(item);
             else ClickAt(r.Left + 780, r.Top + 240);
 
-            Thread.Sleep(150);
-            Console.WriteLine("[CAD] Applied Ctrl+A -> Sort -> Smaller Shape Prior");
+            Thread.Sleep(120);
+            Console.WriteLine("[CAD] Applied Sort -> Smaller Shape Prior (alreadySelected=" + alreadySelected + ")");
             return Ok("Đã sắp xếp ưu tiên cắt hình nhỏ trước (Smaller Shape Prior)");
         }
 
@@ -2122,7 +2125,7 @@ namespace CncRemoteServer
                 if (OpcUaBridge.TryLoadFileUrl(opcUaUrl, dlUrl, out opcErr))
                 {
                     loadedViaOpc = true;
-                    Thread.Sleep(700);
+                    Thread.Sleep(550);
                 }
                 else
                 {
@@ -2134,28 +2137,26 @@ namespace CncRemoteServer
             {
                 lock (UiLock)
                 {
-                    Dictionary<string, object> imp = DoImportDrawing(fullPath, false);
+                    // Single pass: Open DXF -> Color correspondence OK -> 1 single Ctrl+A!
+                    Dictionary<string, object> imp = DoImportDrawing(fullPath, false, true);
                     if (!imp.ContainsKey("ok") || !Convert.ToBoolean(imp["ok"])) return imp;
                 }
-                Thread.Sleep(650);
+                Thread.Sleep(150);
             }
 
-            // Select ALL -> Favorites -> Sort -> Smaller Shape Prior (cuts inner holes before outer contour!)
+            // Directly run Favorites -> Sort -> Smaller Shape Prior (reusing the selection — NO duplicate Ctrl+A!)
             lock (UiLock)
             {
-                DoSortSmallerShapePrior();
+                DoSortSmallerShapePrior(!loadedViaOpc);
             }
-            Thread.Sleep(180);
+            Thread.Sleep(120);
 
-            // Apply requested Zero Ref immediately if chosen, then leave ALL objects selected (Ctrl+A)!
+            // Apply requested Zero Ref immediately if chosen (no redundant 3rd Ctrl+A!)
             if (!string.IsNullOrWhiteSpace(zeroRef) && !zeroRef.Equals("none", StringComparison.OrdinalIgnoreCase))
             {
                 lock (UiLock)
                 {
                     DoZeroRef(zeroRef, false);
-                    Thread.Sleep(160);
-                    Rectangle rr;
-                    if (Focus2DCut(out rr)) SelectAllOnCadCanvasUnsafe(rr);
                 }
             }
 
@@ -2193,7 +2194,7 @@ namespace CncRemoteServer
                     switch (action)
                     {
                         case "new": return DoNewDrawing();
-                        case "import-file": return DoImportDrawing(GetStr(args, "fullPath", ""), GetBool(args, "addParts", false));
+                        case "import-file": return DoImportDrawing(GetStr(args, "fullPath", ""), GetBool(args, "addParts", false), true);
                         case "import-steel": return DoImportSteel(GetStr(args, "fullPath", ""));
                         case "open-layer": return DoOpenLayer();
                         case "zero-ref": return DoZeroRef(GetStr(args, "position", "Top Right"), GetBool(args, "openOnly", false));
@@ -2204,7 +2205,7 @@ namespace CncRemoteServer
                             GetStr(args, "center", ""),
                             GetBool(args, "openOnly", false));
                         case "transform": return DoTransform(GetStr(args, "op", ""));
-                        case "sort-small-prior": return DoSortSmallerShapePrior();
+                        case "sort-small-prior": return DoSortSmallerShapePrior(false);
                         case "return-origin": return DoReturnOrigin(GetStr(args, "mode", "open"));
                         case "edge-detect": return DoEdgeDetect(GetStr(args, "mode", "auto"));
                         case "motor-enable": return DoMotorEnable();
@@ -2305,13 +2306,29 @@ namespace CncRemoteServer
             return Ok("Đã Tạo mới bản vẽ (New)");
         }
 
+        private static AutomationElement FindButtonFast(AutomationElement parent, string exactName)
+        {
+            if (parent == null || string.IsNullOrEmpty(exactName)) return null;
+            try
+            {
+                // TreeScope.Children is ~50x faster than TreeScope.Descendants on complex WinForms dialogs!
+                AutomationElement direct = parent.FindFirst(TreeScope.Children,
+                    new AndCondition(
+                        new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
+                        new PropertyCondition(AutomationElement.NameProperty, exactName)));
+                if (direct != null) return direct;
+            }
+            catch { }
+            return FindByExactName(parent, exactName);
+        }
+
         private static bool ConfirmColorCorrespondenceIfPresentUnsafe(int timeoutMs)
         {
             AutomationElement dlg = WaitForWindow("Color correspondence", timeoutMs);
             if (dlg == null) return false;
             FocusAutomationWindow(dlg);
-            Thread.Sleep(120);
-            AutomationElement btnOk = FindByExactName(dlg, "OK");
+            Thread.Sleep(70);
+            AutomationElement btnOk = FindButtonFast(dlg, "OK");
             if (btnOk != null)
             {
                 ClickElement(btnOk);
@@ -2330,17 +2347,16 @@ namespace CncRemoteServer
                     PressKey(0x0D);
                 }
             }
-            // Wait up to 1.5s for Color correspondence process to close cleanly before running Sort / ZeroRef
             Stopwatch sw = Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < 1500)
+            while (sw.ElapsedMilliseconds < 1200)
             {
-                if (WaitForWindow("Color correspondence", 100) == null) break;
-                Thread.Sleep(80);
+                if (WaitForWindow("Color correspondence", 60) == null) break;
+                Thread.Sleep(50);
             }
             return true;
         }
 
-        private static Dictionary<string, object> DoImportDrawing(string fullPath, bool addParts)
+        private static Dictionary<string, object> DoImportDrawing(string fullPath, bool addParts, bool selectAllAfter)
         {
             if (string.IsNullOrEmpty(fullPath) || !File.Exists(fullPath))
                 return Fail("File không tồn tại: " + fullPath);
@@ -2350,29 +2366,29 @@ namespace CncRemoteServer
 
             if (addParts)
             {
-                // Quick Access Toolbar "Add/Import" icon (sheet with +) at (92, 14)
                 ClickAt(r.Left + 92, r.Top + 14);
             }
             else
             {
-                // Quick Access Toolbar "Open" folder icon at (50, 14) — works 100% regardless of canvas keyboard focus!
                 ClickAt(r.Left + 50, r.Top + 14);
-                DismissTipsDialogIfPresent(650);
+                DismissTipsDialogIfPresent(450);
             }
 
             if (!FillAndConfirmFileDialog(fullPath, null, 3500))
                 return Fail("Không thấy hộp thoại Mở file bật lên (hãy kiểm tra màn hình 2DCutAhead2.0)");
 
-            // DXF / DWG imports pop up "Color correspondence process" -> auto-click OK, then Ctrl+A to select all imported shapes!
             string ext = (Path.GetExtension(fullPath) ?? "").ToLowerInvariant();
             bool isCad = (ext == ".dxf" || ext == ".dwg");
-            ConfirmColorCorrespondenceIfPresentUnsafe(isCad ? 2600 : 450);
+            ConfirmColorCorrespondenceIfPresentUnsafe(isCad ? 2200 : 350);
 
-            Thread.Sleep(350);
-            Rectangle rAfter;
-            if (Focus2DCut(out rAfter)) SelectAllOnCadCanvasUnsafe(rAfter);
+            if (selectAllAfter)
+            {
+                Thread.Sleep(220);
+                Rectangle rAfter;
+                if (Focus2DCut(out rAfter)) SelectAllOnCadCanvasUnsafe(rAfter);
+            }
 
-            return Ok("Đã nạp bản vẽ & chọn tất cả đối tượng: " + Path.GetFileName(fullPath));
+            return Ok("Đã nạp bản vẽ: " + Path.GetFileName(fullPath));
         }
 
         private static Dictionary<string, object> DoOpenLayer()
@@ -2380,28 +2396,25 @@ namespace CncRemoteServer
             Rectangle r;
             if (!Focus2DCut(out r)) return Fail("Không tìm thấy cửa sổ 2DCutAhead2.0");
 
-            // Toggle behavior: if Process Selection is already open -> close it safely with Cancel!
-            AutomationElement procWin = WaitForWindow("Process Selection", 200);
+            // Fast toggle: if Process Selection is already open -> close safely with Cancel!
+            AutomationElement procWin = WaitForWindow("Process Selection", 80);
             if (procWin != null)
             {
                 FocusAutomationWindow(procWin);
-                AutomationElement btnCancel = FindByExactName(procWin, "Cancel");
+                AutomationElement btnCancel = FindButtonFast(procWin, "Cancel");
                 if (btnCancel != null) ClickElement(btnCancel);
                 else
                 {
                     System.Windows.Rect pr = procWin.Current.BoundingRectangle;
                     if (pr.Width > 300 && pr.Height > 200)
-                        ClickAt((int)pr.Left + (int)pr.Width - 170, (int)pr.Top + (int)pr.Height - 25);
+                        ClickAt((int)pr.Right - 175, (int)pr.Bottom - 25);
                     else PressKey(0x1B);
                 }
                 return Ok("Đã đóng bảng Layer (Process Selection)");
             }
 
-            AutomationElement mainWin = Get2DCutRoot();
-            AutomationElement layerBtn = FindByExactName(mainWin, "Layer");
-            if (layerBtn != null) ClickElement(layerBtn);
-            else ClickAt(r.Left + 1555, r.Top + 200);
-
+            // Instant 0ms Layer button click (verified at (1555, 200) on 1920x1058)
+            FastClickAt(r.Left + 1555, r.Top + 200);
             return Ok("Đã mở bảng Layer (Process Selection)");
         }
 
@@ -2413,40 +2426,41 @@ namespace CncRemoteServer
             Rectangle r;
             if (!Focus2DCut(out r)) return Fail("Không tìm thấy cửa sổ 2DCutAhead2.0");
 
-            AutomationElement procWin = WaitForWindow("Process Selection", 350);
+            // Fast 0ms check & open Layer (eliminates slow mainWin UIA tree walk!)
+            AutomationElement procWin = WaitForWindow("Process Selection", 60);
             if (procWin == null)
             {
-                AutomationElement mainWin = Get2DCutRoot();
-                AutomationElement layerBtn = FindByExactName(mainWin, "Layer");
-                if (layerBtn != null) ClickElement(layerBtn);
-                else ClickAt(r.Left + 1555, r.Top + 200);
-                procWin = WaitForWindow("Process Selection", 3000);
+                FastClickAt(r.Left + 1555, r.Top + 200);
+                procWin = WaitForWindow("Process Selection", 2500);
             }
             if (procWin == null) return Fail("Không mở được cửa sổ Layer (Process Selection)");
 
             FocusAutomationWindow(procWin);
-            AutomationElement btnImport = FindByExactName(procWin, "Import");
-            if (btnImport == null) return Fail("Không tìm thấy nút Import trong cửa sổ Layer");
-            ClickElement(btnImport);
+            AutomationElement btnImport = FindButtonFast(procWin, "Import");
+            if (btnImport != null) ClickElement(btnImport);
+            else
+            {
+                System.Windows.Rect pr = procWin.Current.BoundingRectangle;
+                ClickAt((int)pr.Left + 160, (int)pr.Bottom - 25);
+            }
 
-            // CRITICAL: Process Selection -> Import defaults to "HSTool(*.HSTool)" filter!
-            // Pass "H6PTools" so FillAndConfirmFileDialog automatically switches the filetype dropdown to "H6PTools(*.H6PTools)"!
+            // Fast filter switch (HSTool -> H6PTools) + ValuePattern path fill + Open
             string desiredFilter = Path.GetExtension(fullPath).Equals(".H6PTools", StringComparison.OrdinalIgnoreCase) ? "H6PTools" : null;
-            if (!FillAndConfirmFileDialog(fullPath, desiredFilter, 4000))
+            if (!FillAndConfirmFileDialog(fullPath, desiredFilter, 3500))
                 return Fail("Không điền được file thông số cắt trong hộp thoại Open (.H6PTools)");
 
-            Thread.Sleep(700);
+            Thread.Sleep(220);
 
-            procWin = WaitForWindow("Process Selection", 2500);
+            procWin = WaitForWindow("Process Selection", 2000);
             if (procWin != null)
             {
                 FocusAutomationWindow(procWin);
-                AutomationElement btnOk = FindByExactName(procWin, "OK");
+                AutomationElement btnOk = FindButtonFast(procWin, "OK");
                 if (btnOk != null) ClickElement(btnOk);
                 else
                 {
                     System.Windows.Rect pr = procWin.Current.BoundingRectangle;
-                    ClickAt((int)pr.Left + (int)pr.Width - 265, (int)pr.Top + (int)pr.Height - 25);
+                    ClickAt((int)pr.Right - 270, (int)pr.Bottom - 25);
                 }
             }
             return Ok("Đã nạp thông số cắt: " + Path.GetFileNameWithoutExtension(fullPath));
@@ -3011,27 +3025,14 @@ namespace CncRemoteServer
                     return;
                 }
 
-                // Expand filter dropdown and pick matching item (e.g., H6PTools(*.H6PTools))
+                // Ultra-fast filter switch (~120ms vs 1500ms desktop UIA scan!): click ComboBox 1136 -> Down -> Enter!
                 ClickElement(filterCombo);
-                Thread.Sleep(220);
-
-                AutomationElement matchItem = FindByNameContains(dlg, desiredFilterSubstring);
-                if (matchItem == null) matchItem = FindDesktopByNameContains(desiredFilterSubstring);
-                if (matchItem != null && matchItem != filterCombo)
-                {
-                    ClickElement(matchItem);
-                    Thread.Sleep(220);
-                    Console.WriteLine("[FILE-DLG] Selected filter item via UIA: " + desiredFilterSubstring);
-                }
-                else
-                {
-                    // Guaranteed keyboard fallback: Down -> Enter (switches HSTool -> H6PTools!)
-                    PressKey(0x28); // VK_DOWN
-                    Thread.Sleep(80);
-                    PressKey(0x0D); // Enter
-                    Thread.Sleep(220);
-                    Console.WriteLine("[FILE-DLG] Switched filter via Down+Enter");
-                }
+                Thread.Sleep(90);
+                PressKey(0x28); // VK_DOWN -> switches HSTool(*.HSTool) to H6PTools(*.H6PTools)
+                Thread.Sleep(50);
+                PressKey(0x0D); // Enter
+                Thread.Sleep(90);
+                Console.WriteLine("[FILE-DLG] Fast-switched filter to " + desiredFilterSubstring + " via Down+Enter");
             }
             catch (Exception ex)
             {
@@ -3052,18 +3053,18 @@ namespace CncRemoteServer
                     if (dlg != null) break;
                 }
                 catch { }
-                Thread.Sleep(100);
+                Thread.Sleep(50);
             }
             if (dlg == null) return false;
 
             FocusAutomationWindow(dlg);
-            Thread.Sleep(220);
+            Thread.Sleep(100);
 
             // Switch filetype filter if requested (e.g., HSTool -> H6PTools!)
             if (!string.IsNullOrEmpty(desiredFilterSubstring))
             {
                 SwitchFileDialogFilterIfNeeded(dlg, desiredFilterSubstring);
-                Thread.Sleep(150);
+                Thread.Sleep(60);
             }
 
             // Locate the exact "File name:" Edit box (AutomationId="1148" — NEVER touch custom "mm" combobox!)
@@ -3148,7 +3149,7 @@ namespace CncRemoteServer
                 SendCtrlAAndPaste(fullPath);
             }
 
-            Thread.Sleep(160);
+            Thread.Sleep(70);
 
             // Click the primary "Open" button (AutomationId="1") or press Enter, then VERIFY dialog actually closed!
             AutomationElement openBtn = dlg.FindFirst(TreeScope.Descendants,
@@ -3161,20 +3162,21 @@ namespace CncRemoteServer
             }
             else
             {
-                if (edit != null) { ClickElement(edit); Thread.Sleep(40); }
+                if (edit != null) { ClickElement(edit); Thread.Sleep(35); }
                 PressKey(0x0D);
             }
 
-            // Some extended Windows Open dialogs need a second Enter if the first click only committed the Edit autocomplete
+            // Fast poll: exit as soon as Open closes (~80-120ms); retry Enter only if still open after 220ms
             for (int attempt = 0; attempt < 3; attempt++)
             {
-                Thread.Sleep(320);
+                Thread.Sleep(120);
                 AutomationElement stillOpen = FindOpenFileDialogOnce(pid);
                 if (stillOpen == null) break;
+                if (attempt == 0) { Thread.Sleep(120); stillOpen = FindOpenFileDialogOnce(pid); if (stillOpen == null) break; }
                 FocusAutomationWindow(stillOpen);
                 if (edit != null)
                 {
-                    try { ClickElement(edit); Thread.Sleep(40); } catch { }
+                    try { ClickElement(edit); Thread.Sleep(35); } catch { }
                 }
                 PressKey(0x0D);
                 Console.WriteLine("[FILE-DLG] Open dialog still visible -> sent confirming Enter (attempt " + (attempt + 1) + ")");

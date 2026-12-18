@@ -13,6 +13,7 @@ using System.Net.WebSockets;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Web.Script.Serialization;
@@ -2078,12 +2079,41 @@ namespace CncRemoteServer
                     List<object> items = new List<object>();
                     if (!string.IsNullOrEmpty(root) && Directory.Exists(root))
                     {
-                        foreach (FileInfo f in new DirectoryInfo(root).GetFiles().OrderBy(x => x.Name))
+                        Regex rxMm = new Regex(@"(\d+(?:[.,]\d+)?)\s*(?:mm|ly)\b", RegexOptions.IgnoreCase);
+                        List<FileInfo> files = new DirectoryInfo(root).GetFiles().ToList();
+                        files.Sort(delegate(FileInfo a, FileInfo b)
                         {
+                            Match ma = rxMm.Match(a.Name);
+                            Match mb = rxMm.Match(b.Name);
+                            double va = double.MaxValue, vb = double.MaxValue;
+                            if (ma.Success) double.TryParse(ma.Groups[1].Value.Replace(',', '.'), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out va);
+                            if (mb.Success) double.TryParse(mb.Groups[1].Value.Replace(',', '.'), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out vb);
+                            int cmp = va.CompareTo(vb);
+                            if (cmp != 0) return cmp;
+                            return string.Compare(a.Name, b.Name, StringComparison.OrdinalIgnoreCase);
+                        });
+
+                        foreach (FileInfo f in files)
+                        {
+                            string baseName = Path.GetFileNameWithoutExtension(f.Name);
+                            Match mm = rxMm.Match(baseName);
+                            string label = baseName;
+                            double thicknessVal = -1;
+                            if (mm.Success)
+                            {
+                                double tv;
+                                if (double.TryParse(mm.Groups[1].Value.Replace(',', '.'), System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out tv))
+                                {
+                                    thicknessVal = tv;
+                                    string mmTag = tv.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "mm";
+                                    label = mmTag + " • " + baseName;
+                                }
+                            }
                             items.Add(new Dictionary<string, object>
                             {
                                 { "name", f.Name },
-                                { "displayName", Path.GetFileNameWithoutExtension(f.Name) },
+                                { "displayName", label },
+                                { "thicknessMm", thicknessVal },
                                 { "size", f.Length },
                                 { "modified", f.LastWriteTime.ToString("yyyy-MM-dd HH:mm") },
                                 { "fullPath", f.FullName }
