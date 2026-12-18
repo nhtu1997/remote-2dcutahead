@@ -421,6 +421,22 @@ namespace CncRemoteServer
             return true;
         }
 
+        private static bool IsMachineUnhomed(TelemetrySnapshot t)
+        {
+            if (t == null) return true;
+            if (t.alarms != null)
+            {
+                for (int i = 0; i < t.alarms.Count; i++)
+                {
+                    if (t.alarms[i].id == 20021) return true;
+                }
+            }
+            // On this machine (MIN_LIMIT=0, HOME_ABSOLUTE_ENCODER=0), homed X/Y are NEVER < -10mm.
+            // Negative X/Y < -10mm proves the axes have not completed Return Origin yet!
+            if (t.x < -10.0 || t.y < -10.0) return true;
+            return false;
+        }
+
         private static bool HasSeriousAlarm(TelemetrySnapshot t, bool allowUnhomed20021)
         {
             if (t == null) return true;
@@ -531,25 +547,44 @@ namespace CncRemoteServer
             roX = Math.Max(0.0, Math.Min(2050.0, roX));
             roY = Math.Max(0.0, Math.Min(6200.0, roY));
 
+            // CRITICAL SAFETY (HOME_ABSOLUTE_ENCODER=0):
+            // Before Return Origin finishes, X/Y coordinates are relative to wherever power turned on (NOT real table coords!).
+            // If unhomed (#20021, negative X/Y, or auto-opened Home setting modal), NEVER jog to absolute RO coords!
+            // Go straight to Start origin so the controller homes safely toward physical proximity switches!
+            bool preOpenedHome = false;
+            try { preOpenedHome = (WaitForWindow("Home setting", 150) != null); } catch { }
+            bool unhomed = IsMachineUnhomed(init) || preOpenedHome;
+            bool actualMoveRo = moveRoFirst && !unhomed;
+
             _safeMoveCancel = false;
             _homeOriginActive = false;
             _safeMoveRunning = true;
             lock (SafeMoveStatusLock)
             {
                 _safeMoveTarget = "Về Gốc RO";
-                _safeMoveStatus = moveRoFirst
-                    ? ("🏠 Chuẩn bị về Điểm An Toàn RO (X:" + roX.ToString("0.1") + ", Y:" + roY.ToString("0.1") + ") → Return Origin...")
-                    : "🏠 Chuẩn bị chạy Return Origin (Start origin)...";
+                if (moveRoFirst && unhomed)
+                {
+                    _safeMoveStatus = "ℹ️ Máy chưa về gốc (tọa độ tạm) — bỏ qua bước chạy RO, bấm thẳng Start origin!";
+                }
+                else
+                {
+                    _safeMoveStatus = actualMoveRo
+                        ? ("🏠 Chuẩn bị về Điểm An Toàn RO (X:" + roX.ToString("0.1") + ", Y:" + roY.ToString("0.1") + ") → Return Origin...")
+                        : "🏠 Chuẩn bị chạy Return Origin (Start origin)...";
+                }
             }
 
             Thread worker = new Thread(new ThreadStart(delegate
             {
-                RunReturnOriginRoWorker(moveRoFirst, roX, roY, getTelemetry);
+                RunReturnOriginRoWorker(actualMoveRo, roX, roY, getTelemetry);
             }));
             worker.IsBackground = true;
             worker.Start();
 
-            return Ok(moveRoFirst
+            if (moveRoFirst && unhomed)
+                return Ok("Máy chưa về gốc (tọa độ tạm) → Tự động chạy thẳng Return Origin (Start origin) để an toàn!");
+
+            return Ok(actualMoveRo
                 ? ("Bắt đầu: Về RO (X:" + roX.ToString("0.1") + ", Y:" + roY.ToString("0.1") + ") → Tự động Return Origin!")
                 : "Bắt đầu chạy Return Origin (Start origin)!");
         }
@@ -732,9 +767,9 @@ namespace CncRemoteServer
                 _homeOriginActive = true;
                 SetSafeMoveStatus("🏠 Đang chạy Return Origin (Về gốc máy X/Y/Z/F)...", false);
 
-                // PHASE 3: Monitor homing until Home setting dialog disappears cleanly
+                // PHASE 3: Monitor homing until Home setting dialog disappears cleanly (up to 300s for full 6.2m table at 30mm/s!)
                 Stopwatch homeSw = Stopwatch.StartNew();
-                while (homeSw.ElapsedMilliseconds < 120000)
+                while (homeSw.ElapsedMilliseconds < 300000)
                 {
                     if (_safeMoveCancel)
                     {
@@ -773,7 +808,7 @@ namespace CncRemoteServer
                     Thread.Sleep(250);
                 }
 
-                SetSafeMoveStatus("⚠️ Hết thời gian theo dõi Return Origin (120s) — hãy kiểm tra màn hình 2DCutAhead2.0", true);
+                SetSafeMoveStatus("⚠️ Hết thời gian theo dõi Return Origin (5 phút) — hãy kiểm tra màn hình 2DCutAhead2.0", true);
             }
             catch (Exception ex)
             {
@@ -806,14 +841,20 @@ namespace CncRemoteServer
             TelemetrySnapshot init = getTelemetry();
             if (init == null || !init.modbusOnline)
                 return Fail("Chưa đọc được tọa độ Modbus từ 2DCutAhead2.0 — không thể chạy tự động!");
-            bool allow20021 = (targetKey == "ro");
-            if (HasSeriousAlarm(init, allow20021))
+
+            // CRITICAL SAFETY (HOME_ABSOLUTE_ENCODER=0):
+            // NEVER auto-move to absolute table coordinates (4 corners or RO) before Return Origin completes!
+            bool preOpenedHome = false;
+            try { preOpenedHome = (WaitForWindow("Home setting", 150) != null); } catch { }
+            if (IsMachineUnhomed(init) || preOpenedHome)
+                return Fail("⚠️ Máy chưa về gốc máy (tọa độ X/Y chưa cố định)! Hãy bấm '🎯 Chỉ chạy Return Origin ngay' trước — sau khi về gốc xong mới dùng Điểm An Toàn / Đậu RO!");
+
+            if (HasSeriousAlarm(init, false))
                 return Fail("Máy đang có báo động/lỗi — hãy Xóa lỗi trước khi về Điểm An Toàn!");
 
             // Allow Safe Move when Ready (state=4) OR Stopped in BreakPoint / Editable mode (mode=7 or stoppedEditable)!
-            // Also allow RO move on cold boot if the ONLY alarm is #20021 (unhomed)!
             bool isStopped = (getIsStoppedEditable != null && getIsStoppedEditable());
-            bool canMove = (init.state == 4) || (init.state == 5 && (init.mode == 7 || isStopped)) || (allow20021 && IsOnlyUnhomed20021(init));
+            bool canMove = (init.state == 4) || (init.state == 5 && (init.mode == 7 || isStopped));
             if (!canMove)
                 return Fail("Máy đang chạy hoặc tạm dừng cắt dở (" + init.stateName + ") — hãy bấm Dừng (Stop) trước!");
 
@@ -831,7 +872,7 @@ namespace CncRemoteServer
 
             Thread worker = new Thread(new ThreadStart(delegate
             {
-                RunSafeMoveWorker(label, targetX, targetY, getTelemetry, allow20021);
+                RunSafeMoveWorker(label, targetX, targetY, getTelemetry, false);
             }));
             worker.IsBackground = true;
             worker.Start();
