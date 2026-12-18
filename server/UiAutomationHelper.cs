@@ -27,9 +27,10 @@ namespace CncRemoteServer
         private static bool _stepHeldByApp = false;
         private static DateTime _lastModPingUtc = DateTime.MinValue;
 
-        // Closed-loop Safe Move state
+        // Closed-loop Safe Move & Return Origin RO state
         private static volatile bool _safeMoveRunning = false;
         private static volatile bool _safeMoveCancel = false;
+        private static volatile bool _homeOriginActive = false;
         private static readonly object SafeMoveStatusLock = new object();
         private static string _safeMoveStatus = "";
         private static string _safeMoveTarget = "";
@@ -393,6 +394,353 @@ namespace CncRemoteServer
             {
                 _safeMoveCancel = true;
                 Console.WriteLine("[SAFE-MOVE] Cancel requested: " + reason);
+                if (_homeOriginActive)
+                {
+                    ThreadPool.QueueUserWorkItem(delegate
+                    {
+                        try
+                        {
+                            lock (UiLock)
+                            {
+                                StopHomeOriginDialogUnsafe();
+                            }
+                        }
+                        catch { }
+                    });
+                }
+            }
+        }
+
+        private static bool IsOnlyUnhomed20021(TelemetrySnapshot t)
+        {
+            if (t == null || t.alarms == null || t.alarms.Count == 0) return false;
+            for (int i = 0; i < t.alarms.Count; i++)
+            {
+                if (t.alarms[i].id != 20021) return false;
+            }
+            return true;
+        }
+
+        private static bool HasSeriousAlarm(TelemetrySnapshot t, bool allowUnhomed20021)
+        {
+            if (t == null) return true;
+            if (t.state == 3) return true; // Emergency Stop ALWAYS blocks!
+            if (!allowUnhomed20021) return t.hasAlarm || t.state == 6;
+            if (t.alarms != null && t.alarms.Count > 0)
+            {
+                for (int i = 0; i < t.alarms.Count; i++)
+                {
+                    if (t.alarms[i].id != 20021) return true;
+                }
+                return false; // Only #20021 (unhomed) is active -> allowed for Return Origin!
+            }
+            return t.hasAlarm || t.state == 6;
+        }
+
+        private static void StopHomeOriginDialogUnsafe()
+        {
+            AutomationElement dlg = WaitForWindow("Home setting", 250);
+            if (dlg != null)
+            {
+                AutomationElement stopBtn = FindByExactName(dlg, "Stop");
+                if (stopBtn != null) ClickElement(stopBtn);
+                else
+                {
+                    System.Windows.Rect dr = dlg.Current.BoundingRectangle;
+                    if (dr.Width > 200 && dr.Height > 200)
+                        ClickAt((int)dr.Left + 193, (int)dr.Top + 315);
+                }
+                Console.WriteLine("[RO] Clicked Stop inside Home setting dialog");
+            }
+            Rectangle wr;
+            if (FastFocus2DCut(out wr))
+            {
+                PanelOffset stopPo = KeyPanelMap[3];
+                FastClickAt(wr.Right - stopPo.DxFromRight, wr.Top + stopPo.DyFromTop);
+            }
+        }
+
+        public static Dictionary<string, object> StartReturnOriginRoSequence(
+            bool moveRoFirst,
+            double roX,
+            double roY,
+            Func<TelemetrySnapshot> getTelemetry,
+            Func<bool> getIsStoppedEditable)
+        {
+            if (_safeMoveRunning)
+                return Fail("Đang chạy quy trình tự động khác — hãy đợi xong hoặc bấm Hủy!");
+
+            TelemetrySnapshot init = getTelemetry();
+            if (init == null || !init.modbusOnline)
+                return Fail("Chưa kết nối Modbus với 2DCutAhead2.0 — hãy kiểm tra phần mềm 2DCutAhead2.0 đã mở chưa!");
+            if (HasSeriousAlarm(init, true))
+                return Fail("Máy đang có báo động khác (không phải #20021) hoặc Dừng khẩn cấp — hãy Xóa lỗi trước!");
+
+            bool isStopped = (getIsStoppedEditable != null && getIsStoppedEditable());
+            bool isBusyCutting = (init.state == 2) || (init.state == 5 && init.mode != 7 && !isStopped);
+            if (isBusyCutting)
+                return Fail("Máy đang cắt hoặc tạm dừng cắt dở (" + init.stateName + ") — hãy bấm Dừng (Stop) trước!");
+
+            roX = Math.Max(0.0, Math.Min(2050.0, roX));
+            roY = Math.Max(0.0, Math.Min(6200.0, roY));
+
+            _safeMoveCancel = false;
+            _homeOriginActive = false;
+            _safeMoveRunning = true;
+            lock (SafeMoveStatusLock)
+            {
+                _safeMoveTarget = "Về Gốc RO";
+                _safeMoveStatus = moveRoFirst
+                    ? ("🏠 Chuẩn bị về Điểm An Toàn RO (X:" + roX.ToString("0.1") + ", Y:" + roY.ToString("0.1") + ") → Return Origin...")
+                    : "🏠 Chuẩn bị chạy Return Origin (Start origin)...";
+            }
+
+            Thread worker = new Thread(new ThreadStart(delegate
+            {
+                RunReturnOriginRoWorker(moveRoFirst, roX, roY, getTelemetry);
+            }));
+            worker.IsBackground = true;
+            worker.Start();
+
+            return Ok(moveRoFirst
+                ? ("Bắt đầu: Về RO (X:" + roX.ToString("0.1") + ", Y:" + roY.ToString("0.1") + ") → Tự động Return Origin!")
+                : "Bắt đầu chạy Return Origin (Start origin)!");
+        }
+
+        private static void RunReturnOriginRoWorker(bool moveRoFirst, double roX, double roY, Func<TelemetrySnapshot> getTelemetry)
+        {
+            bool turnedFastOn = false;
+            try
+            {
+                // PHASE 1: Move safely to Điểm An Toàn RO (if requested)
+                if (moveRoFirst)
+                {
+                    Rectangle winRect;
+                    lock (UiLock)
+                    {
+                        ReleaseMouseHoldUnsafe("RO sequence start");
+                        if (!FastFocus2DCut(out winRect))
+                        {
+                            SetSafeMoveStatus("❌ Không tìm thấy cửa sổ 2DCutAhead2.0", true);
+                            return;
+                        }
+                        SetCheckboxDirectUnsafe(winRect, 31, false);
+                        SetCheckboxDirectUnsafe(winRect, 27, false);
+                    }
+
+                    bool skipRemainingMoveFor20021 = false;
+
+                    TelemetrySnapshot t0 = getTelemetry();
+                    if (t0 != null && t0.z < -0.5)
+                    {
+                        SetSafeMoveStatus("⬆ Đang nâng trục Z an toàn trước khi về RO (Z:" + t0.z.ToString("0.1") + ")...", false);
+                        string zErr = MoveAxisClosedLoop("Z", 0.0, 22, 30, 0.35, 0.0, 12000, false, getTelemetry, out turnedFastOn, true);
+                        if (zErr != null)
+                        {
+                            if (!_safeMoveCancel && IsOnlyUnhomed20021(getTelemetry()) && zErr.IndexOf("không di chuyển", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                skipRemainingMoveFor20021 = true;
+                                SetSafeMoveStatus("ℹ️ Máy đang báo #20021 (chưa về gốc) — chuyển thẳng sang Return Origin...", false);
+                                Thread.Sleep(300);
+                            }
+                            else
+                            {
+                                SetSafeMoveStatus("⏹ " + zErr, true);
+                                return;
+                            }
+                        }
+                    }
+
+                    if (!skipRemainingMoveFor20021 && !_safeMoveCancel)
+                    {
+                        SetSafeMoveStatus("↔ Đang về Điểm RO — trục X → " + roX.ToString("0.1") + " mm...", false);
+                        string xErr = MoveAxisClosedLoop("X", roX, 26, 24, 3.0, 180.0, 30000, true, getTelemetry, out turnedFastOn, true);
+                        if (xErr != null)
+                        {
+                            if (!_safeMoveCancel && IsOnlyUnhomed20021(getTelemetry()) && xErr.IndexOf("không di chuyển", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                skipRemainingMoveFor20021 = true;
+                                SetSafeMoveStatus("ℹ️ Máy đang báo #20021 (chưa về gốc) — chuyển thẳng sang Return Origin...", false);
+                                Thread.Sleep(300);
+                            }
+                            else
+                            {
+                                SetSafeMoveStatus("⏹ " + xErr, true);
+                                return;
+                            }
+                        }
+                    }
+
+                    if (!skipRemainingMoveFor20021 && !_safeMoveCancel)
+                    {
+                        SetSafeMoveStatus("↕ Đang về Điểm RO — trục Y → " + roY.ToString("0.1") + " mm...", false);
+                        string yErr = MoveAxisClosedLoop("Y", roY, 21, 29, 3.0, 200.0, 45000, true, getTelemetry, out turnedFastOn, true);
+                        if (yErr != null)
+                        {
+                            if (!_safeMoveCancel && IsOnlyUnhomed20021(getTelemetry()) && yErr.IndexOf("không di chuyển", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                skipRemainingMoveFor20021 = true;
+                                SetSafeMoveStatus("ℹ️ Máy đang báo #20021 (chưa về gốc) — chuyển thẳng sang Return Origin...", false);
+                                Thread.Sleep(300);
+                            }
+                            else
+                            {
+                                SetSafeMoveStatus("⏹ " + yErr, true);
+                                return;
+                            }
+                        }
+                    }
+
+                    // Ensure Fast is OFF and mouse is released before opening CNC tab
+                    lock (UiLock)
+                    {
+                        NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+                        _activeHoldKey = -1;
+                        Rectangle wr;
+                        if (FastFocus2DCut(out wr)) SetCheckboxDirectUnsafe(wr, 27, false);
+                    }
+                    Thread.Sleep(250);
+                }
+
+                if (_safeMoveCancel)
+                {
+                    SetSafeMoveStatus("⏹ Đã hủy quy trình Về Gốc RO theo lệnh người dùng", true);
+                    return;
+                }
+
+                // PHASE 2: Switch to CNC tab -> Click Return Origin -> Click Start origin in Home setting dialog
+                SetSafeMoveStatus("🏠 Đang mở tab CNC → Return Origin → Start origin...", false);
+                bool startedOrigin = false;
+                string openErr = null;
+                lock (UiLock)
+                {
+                    Rectangle r;
+                    if (!FastFocus2DCut(out r))
+                    {
+                        openErr = "Không tìm thấy cửa sổ 2DCutAhead2.0";
+                    }
+                    else
+                    {
+                        AutomationElement dlg = WaitForWindow("Home setting", 250);
+                        if (dlg == null)
+                        {
+                            // Verified exact coordinates on 1920x1058 screenshot:
+                            // CNC tab: (316, 40) | Return Origin orange icon: (335, 90)
+                            ClickAt(r.Left + 316, r.Top + 40);
+                            Thread.Sleep(220);
+                            ClickAt(r.Left + 335, r.Top + 90);
+                            dlg = WaitForWindow("Home setting", 3000);
+                            if (dlg == null)
+                            {
+                                // Single retry in case ribbon needed extra wake-up click
+                                ClickAt(r.Left + 316, r.Top + 40);
+                                Thread.Sleep(250);
+                                ClickAt(r.Left + 335, r.Top + 90);
+                                dlg = WaitForWindow("Home setting", 2500);
+                            }
+                        }
+
+                        if (dlg == null)
+                        {
+                            openErr = "Không mở được hộp thoại Home setting (kiểm tra màn hình 2DCutAhead2.0)";
+                        }
+                        else if (_safeMoveCancel)
+                        {
+                            AutomationElement exitBtn = FindByExactName(dlg, "Exit");
+                            if (exitBtn != null) ClickElement(exitBtn);
+                            openErr = "Đã hủy trước khi bấm Start origin";
+                        }
+                        else
+                        {
+                            Thread.Sleep(180);
+                            AutomationElement startBtn = FindByExactName(dlg, "Start origin");
+                            if (startBtn != null)
+                            {
+                                ClickElement(startBtn);
+                            }
+                            else
+                            {
+                                System.Windows.Rect dr = dlg.Current.BoundingRectangle;
+                                ClickAt((int)dr.Left + 60, (int)dr.Top + 315);
+                            }
+                            startedOrigin = true;
+                            Console.WriteLine("[RO] Clicked Start origin inside Home setting!");
+                        }
+                    }
+                }
+
+                if (!startedOrigin)
+                {
+                    SetSafeMoveStatus("❌ " + (openErr ?? "Không kích hoạt được Return Origin"), true);
+                    return;
+                }
+
+                _homeOriginActive = true;
+                SetSafeMoveStatus("🏠 Đang chạy Return Origin (Về gốc máy X/Y/Z/F)...", false);
+
+                // PHASE 3: Monitor homing until Home setting dialog disappears cleanly
+                Stopwatch homeSw = Stopwatch.StartNew();
+                while (homeSw.ElapsedMilliseconds < 120000)
+                {
+                    if (_safeMoveCancel)
+                    {
+                        lock (UiLock) { StopHomeOriginDialogUnsafe(); }
+                        SetSafeMoveStatus("⏹ Đã dừng Return Origin theo lệnh người dùng", true);
+                        return;
+                    }
+
+                    TelemetrySnapshot cur = getTelemetry();
+                    if (cur != null && HasSeriousAlarm(cur, true))
+                    {
+                        SetSafeMoveStatus("🚨 Dừng Return Origin do phát hiện báo động CNC!", true);
+                        return;
+                    }
+
+                    if (cur != null)
+                    {
+                        SetSafeMoveStatus(
+                            "🏠 Đang về gốc máy (Return Origin)... X:" + cur.x.ToString("0.1") +
+                            " Y:" + cur.y.ToString("0.1") + " Z:" + cur.z.ToString("0.1"),
+                            false);
+                    }
+
+                    // Give 2DCutAhead 1.5s to enter homing before checking for dialog auto-close
+                    if (homeSw.ElapsedMilliseconds > 1500)
+                    {
+                        bool dlgStillOpen = WaitForWindow("Home setting", 120) != null;
+                        if (!dlgStillOpen && (cur == null || cur.mode != 5))
+                        {
+                            string pos = cur != null ? (" (X:" + cur.x.ToString("0.1") + ", Y:" + cur.y.ToString("0.1") + ", Z:" + cur.z.ToString("0.1") + ")") : "";
+                            SetSafeMoveStatus("✅ Đã về gốc máy (Return Origin) hoàn tất!" + pos + " — Sẵn sàng cắt.", true);
+                            Console.WriteLine("[RO] Return Origin completed cleanly" + pos);
+                            return;
+                        }
+                    }
+                    Thread.Sleep(250);
+                }
+
+                SetSafeMoveStatus("⚠️ Hết thời gian theo dõi Return Origin (120s) — hãy kiểm tra màn hình 2DCutAhead2.0", true);
+            }
+            catch (Exception ex)
+            {
+                SetSafeMoveStatus("❌ Lỗi Về Gốc RO: " + ex.Message, true);
+            }
+            finally
+            {
+                _homeOriginActive = false;
+                lock (UiLock)
+                {
+                    NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+                    _activeHoldKey = -1;
+                    try
+                    {
+                        Rectangle wr;
+                        if (FastFocus2DCut(out wr)) SetCheckboxDirectUnsafe(wr, 27, false);
+                    }
+                    catch { }
+                }
+                _safeMoveRunning = false;
+                _safeMoveCancel = false;
             }
         }
 
@@ -528,6 +876,22 @@ namespace CncRemoteServer
             Func<TelemetrySnapshot> getTelemetry,
             out bool usedFast)
         {
+            return MoveAxisClosedLoop(axisName, target, posKey, negKey, tolMm, fastThresholdMm, maxMs, allowFast, getTelemetry, out usedFast, false);
+        }
+
+        private static string MoveAxisClosedLoop(
+            string axisName,
+            double target,
+            int posKey,
+            int negKey,
+            double tolMm,
+            double fastThresholdMm,
+            int maxMs,
+            bool allowFast,
+            Func<TelemetrySnapshot> getTelemetry,
+            out bool usedFast,
+            bool allowUnhomed20021)
+        {
             usedFast = false;
             TelemetrySnapshot t = getTelemetry();
             if (t == null || !t.modbusOnline) return "Mất kết nối Modbus!";
@@ -570,7 +934,7 @@ namespace CncRemoteServer
 
                     t = getTelemetry();
                     if (t == null || !t.modbusOnline) return "Mất tín hiệu Modbus — đã dừng an toàn!";
-                    if (t.hasAlarm || t.state == 3 || t.state == 6) return "Phát hiện báo động máy CNC — đã dừng an toàn!";
+                    if (HasSeriousAlarm(t, allowUnhomed20021)) return "Phát hiện báo động máy CNC — đã dừng an toàn!";
 
                     cur = GetAxisValue(t, axisName);
                     double rem = target - cur;
@@ -1101,31 +1465,35 @@ namespace CncRemoteServer
             AutomationElement dlg = WaitForWindow("Home setting", 250);
             if (dlg == null && (mode == "open" || mode == "start_all"))
             {
-                ClickAt(r.Left + 326, r.Top + 42);
-                Thread.Sleep(150);
-                ClickAt(r.Left + 82, r.Top + 95);
-                dlg = WaitForWindow("Home setting", 2500);
+                // Verified on 1920x1058 screenshot: CNC tab=(316,40), Return Origin orange icon=(335,90)
+                ClickAt(r.Left + 316, r.Top + 40);
+                Thread.Sleep(200);
+                ClickAt(r.Left + 335, r.Top + 90);
+                dlg = WaitForWindow("Home setting", 3000);
             }
             if (dlg == null) return Fail("Không mở được cửa sổ Home setting");
 
+            System.Windows.Rect dr = dlg.Current.BoundingRectangle;
             if (mode == "open") return Ok("Đã mở bảng Home setting");
             if (mode == "start_all")
             {
                 AutomationElement btn = FindByExactName(dlg, "Start origin");
-                if (btn == null) return Fail("Không thấy nút Start origin");
-                ClickElement(btn);
+                if (btn != null) ClickElement(btn);
+                else ClickAt((int)dr.Left + 60, (int)dr.Top + 315);
                 return Ok("Đã bấm Start origin");
             }
             if (mode == "stop")
             {
                 AutomationElement btn = FindByExactName(dlg, "Stop");
                 if (btn != null) ClickElement(btn);
+                else ClickAt((int)dr.Left + 193, (int)dr.Top + 315);
                 return Ok("Đã bấm Stop");
             }
             if (mode == "exit")
             {
                 AutomationElement btn = FindByExactName(dlg, "Exit");
                 if (btn != null) ClickElement(btn);
+                else ClickAt((int)dr.Left + 555, (int)dr.Top + 398);
                 return Ok("Đã đóng Home setting");
             }
             return Fail("Chế độ không hợp lệ: " + mode);
@@ -1217,9 +1585,10 @@ namespace CncRemoteServer
         {
             Rectangle r;
             if (!Focus2DCut(out r)) return Fail("Không tìm thấy cửa sổ 2DCutAhead2.0");
-            ClickAt(r.Left + 326, r.Top + 42);
-            Thread.Sleep(150);
-            ClickAt(r.Left + 28, r.Top + 95);
+            // Verified on 1920x1058 screenshot: CNC tab=(316,40), Motor Enable green icon=(290,88)
+            ClickAt(r.Left + 316, r.Top + 40);
+            Thread.Sleep(200);
+            ClickAt(r.Left + 290, r.Top + 88);
             return Ok("Đã bấm Motor Enable");
         }
 

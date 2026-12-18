@@ -48,6 +48,11 @@ namespace CncRemoteServer
         public double safeBottomLeftY = 6200.0;
         public double safeBottomRightX = 2050.0;
         public double safeBottomRightY = 6200.0;
+        public double safeRoX = 269.54;
+        public double safeRoY = 286.21;
+        public bool autoLaunch2DCut = true;
+        public int autoLaunchDelaySec = 6;
+        public string cutAheadExePath = @"C:\RaytoolSoftware\2DCutAhead2.0\2DCutAhead2.0.exe";
         public bool useOpcUa = false;
         public string opcUaUrl = "opc.tcp://127.0.0.1:4840/EMServer";
     }
@@ -146,10 +151,12 @@ namespace CncRemoteServer
 
     class Program
     {
-        public const string SERVER_VERSION = "1.5.0";
+        public const string SERVER_VERSION = "1.6.0";
 
         // Real-time AheadLog watcher flag: distinguishes true Pause vs Stopped/Editable BreakPoint (both report Modbus state=5!)
         static volatile bool _isStoppedEditable = true;
+        static DateTime _last2DCutCheckUtc = DateTime.MinValue;
+        static volatile bool _cached2DCutRunning = false;
 
         static string BaseDir;
         static string WwwDir;
@@ -247,6 +254,32 @@ namespace CncRemoteServer
 
             Thread tHeartbeat = new Thread(WirelessHeartbeatLoop) { IsBackground = true };
             tHeartbeat.Start();
+
+            // Auto-launch 2DCutAhead2.0 on Windows boot if enabled & not already running
+            if (Config.autoLaunch2DCut)
+            {
+                Thread tAutoLaunch = new Thread(new ThreadStart(delegate
+                {
+                    try
+                    {
+                        int waitSec = Math.Max(2, Math.Min(60, Config.autoLaunchDelaySec));
+                        Console.WriteLine("[BOOT] Auto-launch 2DCutAhead2.0 enabled (check after " + waitSec + "s)...");
+                        Thread.Sleep(waitSec * 1000);
+                        if (Process.GetProcessesByName("2DCutAhead2.0").Length == 0)
+                        {
+                            Dictionary<string, object> lr = Launch2DCutAhead(false);
+                            Console.WriteLine("[BOOT] " + GetStr(lr, "message", GetStr(lr, "error", "Done")));
+                        }
+                        else
+                        {
+                            Console.WriteLine("[BOOT] 2DCutAhead2.0 is already running.");
+                        }
+                    }
+                    catch (Exception ex) { Console.WriteLine("[BOOT] Auto-launch error: " + ex.Message); }
+                }));
+                tAutoLaunch.IsBackground = true;
+                tAutoLaunch.Start();
+            }
 
             // Start HTTP listener
             HttpListener listener = new HttpListener();
@@ -1245,6 +1278,69 @@ namespace CncRemoteServer
             lock (TelemetryLock) { return LatestTelemetry; }
         }
 
+        static bool Is2DCutRunningCached()
+        {
+            TelemetrySnapshot s = GetTelemetryCopy();
+            if (s != null && s.modbusOnline)
+            {
+                _cached2DCutRunning = true;
+                return true;
+            }
+            if ((DateTime.UtcNow - _last2DCutCheckUtc).TotalMilliseconds < 2000) return _cached2DCutRunning;
+            _last2DCutCheckUtc = DateTime.UtcNow;
+            try
+            {
+                _cached2DCutRunning = Process.GetProcessesByName("2DCutAhead2.0").Length > 0;
+            }
+            catch { _cached2DCutRunning = false; }
+            return _cached2DCutRunning;
+        }
+
+        static Dictionary<string, object> Launch2DCutAhead(bool bringToFrontIfRunning)
+        {
+            try
+            {
+                Process[] procs = Process.GetProcessesByName("2DCutAhead2.0");
+                if (procs != null && procs.Length > 0)
+                {
+                    _cached2DCutRunning = true;
+                    if (bringToFrontIfRunning) Bring2DCutToFrontIfMinimized();
+                    return new Dictionary<string, object>
+                    {
+                        { "ok", true },
+                        { "alreadyRunning", true },
+                        { "message", "Phần mềm 2DCutAhead2.0 đang mở sẵn!" }
+                    };
+                }
+
+                string exePath;
+                lock (ConfigLock) { exePath = Config.cutAheadExePath; }
+                if (string.IsNullOrWhiteSpace(exePath))
+                    exePath = @"C:\RaytoolSoftware\2DCutAhead2.0\2DCutAhead2.0.exe";
+                if (!File.Exists(exePath))
+                    return Err("Không tìm thấy file 2DCutAhead2.0.exe tại: " + exePath);
+
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = exePath;
+                psi.WorkingDirectory = Path.GetDirectoryName(exePath);
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+                _cached2DCutRunning = true;
+                _last2DCutCheckUtc = DateTime.UtcNow;
+                Console.WriteLine("[SYSTEM] Launched 2DCutAhead2.0: " + exePath);
+                return new Dictionary<string, object>
+                {
+                    { "ok", true },
+                    { "alreadyRunning", false },
+                    { "message", "Đã gửi lệnh mở 2DCutAhead2.0! Đợi 10–15 giây để máy tính kết nối bộ điều khiển CNC." }
+                };
+            }
+            catch (Exception ex)
+            {
+                return Err("Không mở được 2DCutAhead2.0: " + ex.Message);
+            }
+        }
+
         static Dictionary<string, object> BuildSafePointsDict()
         {
             lock (ConfigLock)
@@ -1254,7 +1350,8 @@ namespace CncRemoteServer
                     { "top_left", new Dictionary<string, object> { { "label", "Góc Trên Bên Trái" }, { "x", Config.safeTopLeftX }, { "y", Config.safeTopLeftY } } },
                     { "top_right", new Dictionary<string, object> { { "label", "Góc Trên Bên Phải" }, { "x", Config.safeTopRightX }, { "y", Config.safeTopRightY } } },
                     { "bottom_left", new Dictionary<string, object> { { "label", "Góc Dưới Bên Trái" }, { "x", Config.safeBottomLeftX }, { "y", Config.safeBottomLeftY } } },
-                    { "bottom_right", new Dictionary<string, object> { { "label", "Góc Dưới Bên Phải" }, { "x", Config.safeBottomRightX }, { "y", Config.safeBottomRightY } } }
+                    { "bottom_right", new Dictionary<string, object> { { "label", "Góc Dưới Bên Phải" }, { "x", Config.safeBottomRightX }, { "y", Config.safeBottomRightY } } },
+                    { "ro", new Dictionary<string, object> { { "label", "Điểm An Toàn RO" }, { "x", Config.safeRoX }, { "y", Config.safeRoY } } }
                 };
             }
         }
@@ -1272,6 +1369,7 @@ namespace CncRemoteServer
             outObj["keysState"] = keyBits;
             outObj["latestAlertId"] = latestAlertId;
             outObj["isAdmin"] = IsRunningAsAdmin();
+            outObj["is2DCutRunning"] = Is2DCutRunningCached();
             outObj["version"] = SERVER_VERSION;
             outObj["safeMove"] = UiBot.GetSafeMoveState();
             outObj["safePoints"] = BuildSafePointsDict();
@@ -1589,9 +1687,39 @@ namespace CncRemoteServer
                         else if (target == "top_right") { label = "Góc Trên Bên Phải"; tx = Config.safeTopRightX; ty = Config.safeTopRightY; }
                         else if (target == "bottom_left") { label = "Góc Dưới Bên Trái"; tx = Config.safeBottomLeftX; ty = Config.safeBottomLeftY; }
                         else if (target == "bottom_right") { label = "Góc Dưới Bên Phải"; tx = Config.safeBottomRightX; ty = Config.safeBottomRightY; }
+                        else if (target == "ro") { label = "Điểm An Toàn RO"; tx = Config.safeRoX; ty = Config.safeRoY; }
                         else { res.StatusCode = 400; WriteJson(res, Err("Điểm an toàn không hợp lệ: " + target)); return; }
                     }
                     WriteJson(res, UiBot.StartSafeMove(target, label, tx, ty, GetTelemetryCopy, GetIsStoppedEditable));
+                    return;
+                }
+
+                // ---- 1-Tap Return Origin RO Sequence (Về Điểm An Toàn RO -> CNC -> Return Origin -> Start origin) ----
+                if (path == "/api/return-origin-ro" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    bool moveRoFirst = GetBool(body, "moveRoFirst", true);
+                    double roX, roY;
+                    lock (ConfigLock)
+                    {
+                        roX = Config.safeRoX;
+                        roY = Config.safeRoY;
+                    }
+                    WriteJson(res, UiBot.StartReturnOriginRoSequence(moveRoFirst, roX, roY, GetTelemetryCopy, GetIsStoppedEditable));
+                    return;
+                }
+
+                if (path == "/api/return-origin-ro/cancel" && req.HttpMethod == "POST")
+                {
+                    UiBot.CancelSafeMove("Người dùng bấm Hủy Return Origin trên điện thoại");
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "message", "Đã gửi lệnh dừng Return Origin" } });
+                    return;
+                }
+
+                // ---- Launch 2DCutAhead2.0 remotely ----
+                if (path == "/api/system/launch-2dcut" && req.HttpMethod == "POST")
+                {
+                    WriteJson(res, Launch2DCutAhead(true));
                     return;
                 }
 
@@ -1967,6 +2095,11 @@ namespace CncRemoteServer
                             { "safeBottomLeftY", Config.safeBottomLeftY },
                             { "safeBottomRightX", Config.safeBottomRightX },
                             { "safeBottomRightY", Config.safeBottomRightY },
+                            { "safeRoX", Config.safeRoX },
+                            { "safeRoY", Config.safeRoY },
+                            { "autoLaunch2DCut", Config.autoLaunch2DCut },
+                            { "autoLaunchDelaySec", Config.autoLaunchDelaySec },
+                            { "cutAheadExePath", Config.cutAheadExePath },
                             { "useOpcUa", Config.useOpcUa },
                             { "opcUaUrl", Config.opcUaUrl }
                         };
@@ -2003,6 +2136,11 @@ namespace CncRemoteServer
                         if (body.ContainsKey("safeBottomLeftY")) Config.safeBottomLeftY = GetDouble(body, "safeBottomLeftY", Config.safeBottomLeftY);
                         if (body.ContainsKey("safeBottomRightX")) Config.safeBottomRightX = GetDouble(body, "safeBottomRightX", Config.safeBottomRightX);
                         if (body.ContainsKey("safeBottomRightY")) Config.safeBottomRightY = GetDouble(body, "safeBottomRightY", Config.safeBottomRightY);
+                        if (body.ContainsKey("safeRoX")) Config.safeRoX = GetDouble(body, "safeRoX", Config.safeRoX);
+                        if (body.ContainsKey("safeRoY")) Config.safeRoY = GetDouble(body, "safeRoY", Config.safeRoY);
+                        if (body.ContainsKey("autoLaunch2DCut")) Config.autoLaunch2DCut = GetBool(body, "autoLaunch2DCut", Config.autoLaunch2DCut);
+                        if (body.ContainsKey("autoLaunchDelaySec")) Config.autoLaunchDelaySec = Math.Max(2, Math.Min(60, GetInt(body, "autoLaunchDelaySec", Config.autoLaunchDelaySec)));
+                        if (body.ContainsKey("cutAheadExePath")) Config.cutAheadExePath = GetStr(body, "cutAheadExePath", Config.cutAheadExePath).Trim();
                         if (body.ContainsKey("useOpcUa")) Config.useOpcUa = GetBool(body, "useOpcUa", Config.useOpcUa);
                         if (body.ContainsKey("opcUaUrl")) Config.opcUaUrl = GetStr(body, "opcUaUrl", Config.opcUaUrl).Trim();
                     }

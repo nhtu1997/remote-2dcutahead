@@ -68,6 +68,14 @@
         <button id="btnCancelSafeMove" class="btn-clear-alm">⏹ HỦY</button>
       </div>
 
+      <!-- 2DCUTAHEAD NOT RUNNING BANNER -->
+      <div id="launch2dBanner" class="launch-banner hidden">
+        <div class="safe-banner-text">
+          <strong>🚀 2DCutAhead2.0 đang tắt</strong> — bấm để mở phần mềm trên PC
+        </div>
+        <button id="btnBannerLaunch2D" class="btn-launch-2d">▶ Mở ngay</button>
+      </div>
+
       <!-- COMPACT COORDINATES BAR -->
       <div class="coord-grid">
         <div class="coord-box"><span class="coord-lbl">X</span><span id="valX" class="coord-num">0.000</span></div>
@@ -134,13 +142,17 @@
           </div>
         </div>
 
-        <!-- Quick Actions Box (Per Page 2 notes: Safe Parking + Edge Detect, removed Return Origin & Motor Enable) -->
+        <!-- Quick Actions Box -->
         <div class="card quick-cnc-strip">
           <div class="card-title">Thao tác nhanh</div>
           <div class="quick-cnc-grid2">
             <button class="btn btn-secondary btn-sm" data-open-modal="modalSafePos">🛡 Về Điểm An Toàn<br><small>Đủ 4 góc bàn cắt</small></button>
             <button class="btn btn-secondary btn-sm" data-open-modal="modalEdge">📐 Chế độ Tìm cạnh<br><small>Auto / Tay / Tròn</small></button>
           </div>
+          <button class="btn btn-ro-main btn-block" data-open-modal="modalReturnOriginRo">
+            <span>🏠 Về Gốc RO &amp; Return Origin</span>
+            <small id="lblQuickRoCoords">Về RO (269.5, 286.2) → Tự động Return Origin</small>
+          </button>
         </div>
       </section>
 
@@ -328,6 +340,14 @@
             <span>Xác nhận 2 lần trước khi bấm Bắt đầu (Start)</span>
             <input id="cfgConfirmStart" type="checkbox" checked />
           </label>
+          <label class="switch-row">
+            <span>🚀 Tự động mở 2DCutAhead2.0 khi PC khởi động Server</span>
+            <input id="cfgAutoLaunch2DCut" type="checkbox" checked />
+          </label>
+          <div class="form-group">
+            <label>Độ trễ trước khi tự mở 2DCutAhead2.0 (giây, khuyên 6–10s)</label>
+            <input id="cfgAutoLaunchDelay" type="text" inputmode="numeric" placeholder="6" />
+          </div>
           <div class="form-group">
             <label>Thư mục lưu bản vẽ trên PC</label>
             <input id="cfgUploadDir" type="text" placeholder="F:\File Cat" />
@@ -343,7 +363,7 @@
         </div>
 
         <div class="card">
-          <div class="card-title">🛡 Tọa độ 4 Điểm An Toàn (mm)</div>
+          <div class="card-title">🛡 Tọa độ Điểm An Toàn &amp; Điểm RO (mm)</div>
           <div class="info-note" style="margin-top:0;margin-bottom:8px;">
             Đúng hướng nhìn bàn cắt (Y=0 ở Trên, Y=6200 ở Dưới). Máy tự nâng Z an toàn rồi chạy X → Y.
           </div>
@@ -366,6 +386,11 @@
             <span class="safe-coord-lbl">↘ Dưới Phải</span>
             <input id="cfgSafeBrX" type="text" inputmode="decimal" placeholder="X (2050)" />
             <input id="cfgSafeBrY" type="text" inputmode="decimal" placeholder="Y (6200)" />
+          </div>
+          <div class="safe-coord-row">
+            <span class="safe-coord-lbl">🏠 Điểm RO</span>
+            <input id="cfgSafeRoX" type="text" inputmode="decimal" placeholder="X (269.54)" />
+            <input id="cfgSafeRoY" type="text" inputmode="decimal" placeholder="Y (286.21)" />
           </div>
         </div>
 
@@ -409,7 +434,7 @@
         <div class="card">
           <div class="card-title">Cập nhật App Android từ GitHub</div>
           <div class="info-note">
-            Phiên bản hiện tại: <strong id="lblAppVersion">v1.5.0</strong>
+            Phiên bản hiện tại: <strong id="lblAppVersion">v1.6.0</strong>
             <span id="lblPlatformTag" class="badge">Web</span>
           </div>
           <div class="form-group">
@@ -462,6 +487,30 @@
       <div class="modal-actions" style="margin-top:12px;">
         <button class="btn btn-danger btn-sm" id="btnModalCancelSafe">⏹ Hủy chạy</button>
         <button class="btn btn-secondary btn-sm" data-close-modal="modalSafePos">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: VỀ GỐC RO & RETURN ORIGIN (KHỞI ĐỘNG MÁY) -->
+  <div id="modalReturnOriginRo" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3>🏠 Về Gốc RO &amp; Return Origin</h3>
+      <p>Quy trình khởi động chuẩn: chạy về <strong>Điểm An Toàn RO</strong> (<span id="lblModalRoCoords">X: 269.54 • Y: 286.21</span>), sau đó mở tab <strong>CNC → Return Origin → Start origin</strong>. Khi hộp thoại tự tắt là máy đã sẵn sàng cắt.</p>
+      <div class="safe-grid">
+        <button class="btn btn-primary btn-block" id="btnRunRoAndOrigin" style="padding:12px 10px;">
+          🏠 Về Điểm RO → Tự động Return Origin
+        </button>
+        <button class="btn btn-secondary btn-block" id="btnRunOriginOnly">
+          🎯 Chỉ chạy Return Origin ngay (Start origin)
+        </button>
+        <button class="btn btn-secondary btn-block" id="btnRunMoveRoOnly">
+          📍 Chỉ chạy về Điểm An Toàn RO
+        </button>
+      </div>
+      <div class="modal-actions" style="margin-top:12px;">
+        <button class="btn btn-secondary btn-sm" id="btnModalLaunch2D">🚀 Mở 2DCutAhead</button>
+        <button class="btn btn-danger btn-sm" id="btnModalCancelRo">⏹ Dừng</button>
+        <button class="btn btn-secondary btn-sm" data-close-modal="modalReturnOriginRo">Đóng</button>
       </div>
     </div>
   </div>

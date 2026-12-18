@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "1.5.0";
+  const APP_VERSION = "1.6.0";
   const DEFAULT_PIN = "130397";
   const isAndroid = typeof window.AndroidBridge !== "undefined";
 
@@ -34,7 +34,8 @@
       top_left: { label: "Góc Trên Bên Trái", x: 0, y: 0 },
       top_right: { label: "Góc Trên Bên Phải", x: 2050, y: 0 },
       bottom_left: { label: "Góc Dưới Bên Trái", x: 0, y: 6200 },
-      bottom_right: { label: "Góc Dưới Bên Phải", x: 2050, y: 6200 }
+      bottom_right: { label: "Góc Dưới Bên Phải", x: 2050, y: 6200 },
+      ro: { label: "Điểm An Toàn RO", x: 269.54, y: 286.21 }
     },
     ws: null,
     wsOpen: false,
@@ -389,6 +390,10 @@
     if (data.isAdmin === false) $("adminWarning").classList.remove("hidden");
     else $("adminWarning").classList.add("hidden");
 
+    if ($("launch2dBanner")) {
+      $("launch2dBanner").classList.toggle("hidden", data.is2DCutRunning !== false);
+    }
+
     if (data.safePoints) {
       state.safePoints = data.safePoints;
       renderSafePointLabels();
@@ -404,6 +409,12 @@
     if (sp.top_right && $("lblSafeTR")) $("lblSafeTR").textContent = `X: ${Number(sp.top_right.x).toFixed(0)} • Y: ${Number(sp.top_right.y).toFixed(0)}`;
     if (sp.bottom_left && $("lblSafeBL")) $("lblSafeBL").textContent = `X: ${Number(sp.bottom_left.x).toFixed(0)} • Y: ${Number(sp.bottom_left.y).toFixed(0)}`;
     if (sp.bottom_right && $("lblSafeBR")) $("lblSafeBR").textContent = `X: ${Number(sp.bottom_right.x).toFixed(0)} • Y: ${Number(sp.bottom_right.y).toFixed(0)}`;
+    if (sp.ro) {
+      const rx = Number(sp.ro.x).toFixed(2);
+      const ry = Number(sp.ro.y).toFixed(2);
+      if ($("lblQuickRoCoords")) $("lblQuickRoCoords").textContent = `Về RO (${rx}, ${ry}) → Tự động Return Origin`;
+      if ($("lblModalRoCoords")) $("lblModalRoCoords").textContent = `X: ${rx} • Y: ${ry}`;
+    }
   }
 
   function renderSafeMoveBanner(sm) {
@@ -443,8 +454,41 @@
     haptic(50);
     try {
       await apiJson("/api/safe-move/cancel", {});
-      showToast("⏹ Đã hủy về Điểm An Toàn");
+      showToast("⏹ Đã gửi lệnh hủy / dừng");
     } catch (_) {}
+  }
+
+  async function triggerReturnOriginRo(moveRoFirst) {
+    const ro = (state.safePoints && state.safePoints.ro) || { x: 269.54, y: 286.21 };
+    const title = moveRoFirst
+      ? "🏠 Xác nhận Về RO → Return Origin"
+      : "🎯 Xác nhận Chạy Return Origin ngay";
+    const body = moveRoFirst
+      ? `Máy sẽ thực hiện tự động:\n1. Nâng trục Z an toàn → chạy về Điểm An Toàn RO (X: ${Number(ro.x).toFixed(2)}, Y: ${Number(ro.y).toFixed(2)})\n2. Mở tab CNC → bấm Return Origin → bấm Start origin (về gốc máy X/Y/Z/F)\n\nBạn chắc chắn bàn cắt trống an toàn? (Có thể bấm ⏹ DỪNG / HỦY bất cứ lúc nào)`
+      : `Máy sẽ mở tab CNC → bấm Return Origin → bấm Start origin để tự động đưa các trục X/Y/Z/F về gốc máy ngay.\n\nBạn chắc chắn bàn cắt không có vật cản?`;
+    const ok = await showConfirm(title, body);
+    if (!ok) return;
+    closeModal("modalReturnOriginRo");
+    haptic(35);
+    try {
+      const r = await apiJson("/api/return-origin-ro", { moveRoFirst: !!moveRoFirst });
+      if (r.ok) showToast("🏠 " + (r.message || "Đang thực hiện Về Gốc RO..."));
+      else showToast("❌ " + (r.error || "Không thể thực hiện Return Origin"));
+    } catch (e) {
+      showToast("❌ Lỗi: " + e.message);
+    }
+  }
+
+  async function launch2DCutAhead() {
+    haptic(25);
+    showToast("⏳ Đang gửi lệnh mở 2DCutAhead2.0 trên PC...");
+    try {
+      const r = await apiJson("/api/system/launch-2dcut", {});
+      if (r.ok) showToast("🚀 " + (r.message || "Đã mở 2DCutAhead2.0!"));
+      else showToast("❌ " + (r.error || "Không mở được 2DCutAhead2.0"));
+    } catch (e) {
+      showToast("❌ Lỗi: " + e.message);
+    }
   }
 
   async function loadAlerts(initial) {
@@ -1303,6 +1347,10 @@
         if ($("cfgSafeBlY")) $("cfgSafeBlY").value = s.safeBottomLeftY !== undefined ? s.safeBottomLeftY : 6200;
         if ($("cfgSafeBrX")) $("cfgSafeBrX").value = s.safeBottomRightX !== undefined ? s.safeBottomRightX : 2050;
         if ($("cfgSafeBrY")) $("cfgSafeBrY").value = s.safeBottomRightY !== undefined ? s.safeBottomRightY : 6200;
+        if ($("cfgSafeRoX")) $("cfgSafeRoX").value = s.safeRoX !== undefined ? s.safeRoX : 269.54;
+        if ($("cfgSafeRoY")) $("cfgSafeRoY").value = s.safeRoY !== undefined ? s.safeRoY : 286.21;
+        if ($("cfgAutoLaunch2DCut")) $("cfgAutoLaunch2DCut").checked = s.autoLaunch2DCut !== false;
+        if ($("cfgAutoLaunchDelay")) $("cfgAutoLaunchDelay").value = s.autoLaunchDelaySec !== undefined ? s.autoLaunchDelaySec : 6;
         if ($("cfgUseOpcUa")) $("cfgUseOpcUa").checked = !!s.useOpcUa;
         if ($("cfgOpcUaUrl")) $("cfgOpcUaUrl").value = s.opcUaUrl || "opc.tcp://127.0.0.1:4840/EMServer";
       }
@@ -1341,6 +1389,10 @@
       safeBottomLeftY: parseFloat($("cfgSafeBlY").value) || 0,
       safeBottomRightX: parseFloat($("cfgSafeBrX").value) || 0,
       safeBottomRightY: parseFloat($("cfgSafeBrY").value) || 0,
+      safeRoX: $("cfgSafeRoX") ? (parseFloat($("cfgSafeRoX").value) || 269.54) : 269.54,
+      safeRoY: $("cfgSafeRoY") ? (parseFloat($("cfgSafeRoY").value) || 286.21) : 286.21,
+      autoLaunch2DCut: $("cfgAutoLaunch2DCut") ? !!$("cfgAutoLaunch2DCut").checked : true,
+      autoLaunchDelaySec: $("cfgAutoLaunchDelay") ? (parseInt($("cfgAutoLaunchDelay").value, 10) || 6) : 6,
       useOpcUa: !!($("cfgUseOpcUa") && $("cfgUseOpcUa").checked),
       opcUaUrl: $("cfgOpcUaUrl") ? $("cfgOpcUaUrl").value.trim() : "opc.tcp://127.0.0.1:4840/EMServer"
     };
@@ -1664,10 +1716,17 @@
     document.querySelectorAll("[data-close-modal]").forEach((btn) => {
       btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
     });
-    ["modalSafePos", "modalCreateShape", "modalZeroRef", "modalScale", "modalTransform", "modalEdge"].forEach((mid) => {
+    ["modalSafePos", "modalReturnOriginRo", "modalCreateShape", "modalZeroRef", "modalScale", "modalTransform", "modalEdge"].forEach((mid) => {
       const m = $(mid);
       if (m) m.addEventListener("click", (e) => { if (e.target === m) closeModal(mid); });
     });
+
+    if ($("btnBannerLaunch2D")) $("btnBannerLaunch2D").onclick = launch2DCutAhead;
+    if ($("btnModalLaunch2D")) $("btnModalLaunch2D").onclick = () => { closeModal("modalReturnOriginRo"); launch2DCutAhead(); };
+    if ($("btnRunRoAndOrigin")) $("btnRunRoAndOrigin").onclick = () => triggerReturnOriginRo(true);
+    if ($("btnRunOriginOnly")) $("btnRunOriginOnly").onclick = () => triggerReturnOriginRo(false);
+    if ($("btnRunMoveRoOnly")) $("btnRunMoveRoOnly").onclick = () => { closeModal("modalReturnOriginRo"); triggerSafeMove("ro"); };
+    if ($("btnModalCancelRo")) $("btnModalCancelRo").onclick = () => { closeModal("modalReturnOriginRo"); cancelSafeMove(); };
 
     $("btnWfNew").onclick = () => runWorkflow("new");
     $("btnWfLayer").onclick = () => runWorkflow("open-layer");

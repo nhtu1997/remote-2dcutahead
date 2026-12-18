@@ -24,6 +24,11 @@
   "safeBottomLeftY": 6200.0,
   "safeBottomRightX": 2050.0,
   "safeBottomRightY": 6200.0,
+  "safeRoX": 269.54,
+  "safeRoY": 286.21,
+  "autoLaunch2DCut": true,
+  "autoLaunchDelaySec": 6,
+  "cutAheadExePath": "C:\\RaytoolSoftware\\2DCutAhead2.0\\2DCutAhead2.0.exe",
   "useOpcUa": false,
   "opcUaUrl": "opc.tcp://127.0.0.1:4840/EMServer"
 }
