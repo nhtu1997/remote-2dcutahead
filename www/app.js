@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "1.4.0";
+  const APP_VERSION = "1.5.0";
   const DEFAULT_PIN = "130397";
   const isAndroid = typeof window.AndroidBridge !== "undefined";
 
@@ -29,10 +29,12 @@
     fnHeld: false,
     modHeld: { 27: false, 31: false },
     safeMoveRunning: false,
+    activeShapeTab: "circle",
     safePoints: {
-      top_right: { label: "Góc Trên Bên Phải", x: 2050, y: 6200 },
-      top_left: { label: "Góc Trên Bên Trái", x: 0, y: 6200 },
-      bottom_right: { label: "Góc Dưới Bên Phải", x: 2050, y: 0 }
+      top_left: { label: "Góc Trên Bên Trái", x: 0, y: 0 },
+      top_right: { label: "Góc Trên Bên Phải", x: 2050, y: 0 },
+      bottom_left: { label: "Góc Dưới Bên Trái", x: 0, y: 6200 },
+      bottom_right: { label: "Góc Dưới Bên Phải", x: 2050, y: 6200 }
     },
     ws: null,
     wsOpen: false,
@@ -374,7 +376,7 @@
       !t.modbusOnline ? "dot-gray" :
       (t.hasAlarm || t.state === 3 || t.state === 6) ? "dot-red" :
       t.state === 2 ? "dot-blue" :
-      t.state === 5 ? "dot-amber" : "dot-green"
+      (t.state === 5 && !t.isStoppedBreakPoint) ? "dot-amber" : "dot-green"
     );
 
     if (t.alarms && t.alarms.length > 0) {
@@ -398,9 +400,10 @@
 
   function renderSafePointLabels() {
     const sp = state.safePoints || {};
-    if (sp.top_right && $("lblSafeTR")) $("lblSafeTR").textContent = `X: ${Number(sp.top_right.x).toFixed(1)} • Y: ${Number(sp.top_right.y).toFixed(1)}`;
-    if (sp.top_left && $("lblSafeTL")) $("lblSafeTL").textContent = `X: ${Number(sp.top_left.x).toFixed(1)} • Y: ${Number(sp.top_left.y).toFixed(1)}`;
-    if (sp.bottom_right && $("lblSafeBR")) $("lblSafeBR").textContent = `X: ${Number(sp.bottom_right.x).toFixed(1)} • Y: ${Number(sp.bottom_right.y).toFixed(1)}`;
+    if (sp.top_left && $("lblSafeTL")) $("lblSafeTL").textContent = `X: ${Number(sp.top_left.x).toFixed(0)} • Y: ${Number(sp.top_left.y).toFixed(0)}`;
+    if (sp.top_right && $("lblSafeTR")) $("lblSafeTR").textContent = `X: ${Number(sp.top_right.x).toFixed(0)} • Y: ${Number(sp.top_right.y).toFixed(0)}`;
+    if (sp.bottom_left && $("lblSafeBL")) $("lblSafeBL").textContent = `X: ${Number(sp.bottom_left.x).toFixed(0)} • Y: ${Number(sp.bottom_left.y).toFixed(0)}`;
+    if (sp.bottom_right && $("lblSafeBR")) $("lblSafeBR").textContent = `X: ${Number(sp.bottom_right.x).toFixed(0)} • Y: ${Number(sp.bottom_right.y).toFixed(0)}`;
   }
 
   function renderSafeMoveBanner(sm) {
@@ -1064,9 +1067,215 @@
     }
   }
 
+  // ==================== PARAMETRIC 2D SHAPE BUILDER (LIVE SVG PREVIEW) ====================
+  function pNum(id) {
+    const el = $(id);
+    if (!el) return 0;
+    const v = parseFloat(String(el.value || "0").replace(",", "."));
+    return isNaN(v) ? 0 : v;
+  }
+
+  function switchShapeTab(kind) {
+    state.activeShapeTab = kind;
+    document.querySelectorAll("[data-shapetab]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.shapetab === kind);
+    });
+    ["circle", "rect", "triangle"].forEach((k) => {
+      const f = $("shapeForm-" + k);
+      if (f) f.classList.toggle("hidden", k !== kind);
+    });
+    // Smart default Zero Ref: Center for Circle, Top Right for Rect/Triangle
+    if ($("selShapeZeroRef")) {
+      $("selShapeZeroRef").value = (kind === "circle") ? "Center" : "Top Right";
+    }
+    renderShapePreview();
+  }
+
+  function renderShapePreview() {
+    const svg = $("shapePreviewSvg");
+    const note = $("shapePreviewNote");
+    if (!svg) return;
+    const W = 260, H = 165, cx = W / 2, cy = H / 2;
+    let out = '<defs><pattern id="cadg" width="16" height="16" patternUnits="userSpaceOnUse"><path d="M 16 0 L 0 0 0 16" fill="none" stroke="#182230" stroke-width="0.7"/></pattern></defs>';
+    out += `<rect x="0" y="0" width="${W}" height="${H}" fill="url(#cadg)"/>`;
+    let msg = "";
+    let warn = false;
+
+    if (state.activeShapeTab === "circle") {
+      const od = pNum("shCirOuter");
+      const id = pNum("shCirInner");
+      const cnt = Math.floor(pNum("shCirBolts"));
+      const bd = pNum("shCirBoltD");
+      const pcd = pNum("shCirPcd");
+      if (od <= 0) {
+        note.textContent = "Nhập Đường kính ngoài > 0 mm";
+        svg.innerHTML = out;
+        return;
+      }
+      const rMax = 64;
+      const sc = (rMax * 2) / od;
+      const rOut = (od / 2) * sc;
+      out += `<circle cx="${cx}" cy="${cy}" r="${rOut.toFixed(1)}" fill="none" stroke="#c084fc" stroke-width="2"/>`;
+      out += `<line x1="${cx - rOut - 8}" y1="${cy}" x2="${cx + rOut + 8}" y2="${cy}" stroke="#334155" stroke-dasharray="4 3" stroke-width="0.9"/>`;
+      out += `<line x1="${cx}" y1="${cy - rOut - 8}" x2="${cx}" y2="${cy + rOut + 8}" stroke="#334155" stroke-dasharray="4 3" stroke-width="0.9"/>`;
+      msg = `Ø ngoài ${od}mm`;
+
+      if (id > 0) {
+        if (id >= od) { warn = true; msg = "⚠ ĐK trong phải nhỏ hơn ĐK ngoài!"; }
+        else {
+          out += `<circle cx="${cx}" cy="${cy}" r="${((id / 2) * sc).toFixed(1)}" fill="none" stroke="#f97316" stroke-width="1.8"/>`;
+          msg += ` • Ø trong ${id}`;
+        }
+      }
+      if (cnt > 0 && bd > 0 && pcd > 0) {
+        if ((pcd + bd) >= od || (id > 0 && (pcd - bd) <= id)) {
+          warn = true;
+          msg = "⚠ Lỗ ốc chạm biên / lỗ trong! Kiểm tra PCD & ĐK lỗ ốc";
+        } else {
+          const rPcd = (pcd / 2) * sc;
+          const rB = Math.max(2, (bd / 2) * sc);
+          out += `<circle cx="${cx}" cy="${cy}" r="${rPcd.toFixed(1)}" fill="none" stroke="#4ade80" stroke-dasharray="4 3" stroke-width="1.1"/>`;
+          for (let i = 0; i < Math.min(cnt, 100); i++) {
+            const rad = (90 - i * (360 / cnt)) * Math.PI / 180;
+            const bx = cx + rPcd * Math.cos(rad);
+            const by = cy - rPcd * Math.sin(rad);
+            out += `<circle cx="${bx.toFixed(1)}" cy="${by.toFixed(1)}" r="${rB.toFixed(1)}" fill="none" stroke="#22d3ee" stroke-width="1.6"/>`;
+          }
+          msg += ` • ${cnt} lỗ Ø${bd} (PCD ${pcd})`;
+        }
+      }
+      out += `<text x="8" y="16" fill="#e2e8f0" font-size="11" font-family="Consolas">Ø${od}</text>`;
+    } else if (state.activeShapeTab === "rect") {
+      const rw = pNum("shRectW");
+      const rh = pNum("shRectH");
+      const cd = pNum("shRectCenterD");
+      const cOffX = pNum("shRectCenterX");
+      const cOffY = pNum("shRectCenterY");
+      const bd = pNum("shRectBoltD");
+      const mx = pNum("shRectMarginX");
+      const my = pNum("shRectMarginY") > 0 ? pNum("shRectMarginY") : mx;
+      if (rw <= 0 || rh <= 0) {
+        note.textContent = "Nhập Chiều Rộng & Chiều Dài > 0 mm";
+        svg.innerHTML = out;
+        return;
+      }
+      const sc = Math.min(185 / rw, 122 / rh);
+      const pw = rw * sc, ph = rh * sc;
+      const x0 = cx - pw / 2, y0 = cy - ph / 2;
+      out += `<rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${pw.toFixed(1)}" height="${ph.toFixed(1)}" fill="none" stroke="#c084fc" stroke-width="2"/>`;
+      msg = `Tấm ${rw} × ${rh} mm`;
+
+      if (cd > 0) {
+        const hx = cOffX > 0 ? cOffX : rw / 2;
+        const hy = cOffY > 0 ? cOffY : rh / 2;
+        const rc = cd / 2;
+        if (hx - rc <= 0 || hx + rc >= rw || hy - rc <= 0 || hy + rc >= rh) {
+          warn = true; msg = "⚠ Lỗ giữa vượt ngoài tấm!";
+        } else {
+          const sx = x0 + hx * sc;
+          const sy = (y0 + ph) - hy * sc; // Y measured from bottom edge
+          const sr = Math.max(2.5, rc * sc);
+          out += `<circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="${sr.toFixed(1)}" fill="none" stroke="#f97316" stroke-width="1.8"/>`;
+          out += `<line x1="${sx - sr - 5}" y1="${sy}" x2="${sx + sr + 5}" y2="${sy}" stroke="#38bdf8" stroke-dasharray="3 2" stroke-width="0.9"/>`;
+          out += `<line x1="${sx}" y1="${sy - sr - 5}" x2="${sx}" y2="${sy + sr + 5}" stroke="#38bdf8" stroke-dasharray="3 2" stroke-width="0.9"/>`;
+          msg += ` • Lỗ Ø${cd}`;
+        }
+      }
+      if (bd > 0 && mx > 0) {
+        const rb = bd / 2;
+        if (mx - rb <= 0 || my - rb <= 0 || mx * 2 >= rw || my * 2 >= rh) {
+          warn = true; msg = "⚠ 4 lỗ ốc góc vượt ngoài tấm!";
+        } else {
+          const sr = Math.max(2, rb * sc);
+          const pts = [[mx, my], [rw - mx, my], [rw - mx, rh - my], [mx, rh - my]];
+          out += `<rect x="${(x0 + mx * sc).toFixed(1)}" y="${(y0 + my * sc).toFixed(1)}" width="${((rw - 2 * mx) * sc).toFixed(1)}" height="${((rh - 2 * my) * sc).toFixed(1)}" fill="none" stroke="#f97316" stroke-dasharray="4 3" stroke-width="1"/>`;
+          pts.forEach((p) => {
+            out += `<circle cx="${(x0 + p[0] * sc).toFixed(1)}" cy="${(y0 + ph - p[1] * sc).toFixed(1)}" r="${sr.toFixed(1)}" fill="none" stroke="#22d3ee" stroke-width="1.6"/>`;
+          });
+          msg += ` • 4 lỗ Ø${bd} (mép ${mx}×${my})`;
+        }
+      }
+      out += `<text x="${cx}" y="${(y0 + ph + 14).toFixed(1)}" text-anchor="middle" fill="#facc15" font-size="11" font-family="Consolas">Rộng ${rw}</text>`;
+      out += `<text x="${(x0 + pw + 6).toFixed(1)}" y="${cy}" fill="#facc15" font-size="11" font-family="Consolas">Dài ${rh}</text>`;
+    } else if (state.activeShapeTab === "triangle") {
+      const s1 = pNum("shTriS1");
+      const s2 = pNum("shTriS2");
+      const single = $("shTriSingle") && $("shTriSingle").checked;
+      if (s1 <= 0 || s2 <= 0) {
+        note.textContent = "Nhập Cạnh 1 & Cạnh 2 > 0 mm";
+        svg.innerHTML = out;
+        return;
+      }
+      const sc = Math.min(180 / s2, 120 / s1);
+      const pw = s2 * sc, ph = s1 * sc;
+      const x0 = cx - pw / 2, y0 = cy - ph / 2;
+      if (!single) {
+        out += `<rect x="${x0.toFixed(1)}" y="${y0.toFixed(1)}" width="${pw.toFixed(1)}" height="${ph.toFixed(1)}" fill="none" stroke="#c084fc" stroke-width="2"/>`;
+        out += `<line x1="${x0.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${(x0 + pw).toFixed(1)}" y2="${(y0 + ph).toFixed(1)}" stroke="#22d3ee" stroke-width="2"/>`;
+        msg = `Ke đôi ${s1} × ${s2} mm (2 ke + 1 đường chéo)`;
+      } else {
+        out += `<polygon points="${x0.toFixed(1)},${(y0 + ph).toFixed(1)} ${(x0 + pw).toFixed(1)},${(y0 + ph).toFixed(1)} ${x0.toFixed(1)},${y0.toFixed(1)}" fill="none" stroke="#c084fc" stroke-width="2"/>`;
+        msg = `Ke đơn ${s1} × ${s2} mm`;
+      }
+      out += `<text x="${(x0 - 6).toFixed(1)}" y="${cy}" text-anchor="end" fill="#facc15" font-size="11" font-family="Consolas">C1: ${s1}</text>`;
+      out += `<text x="${cx}" y="${(y0 + ph + 14).toFixed(1)}" text-anchor="middle" fill="#facc15" font-size="11" font-family="Consolas">Cạnh 2: ${s2}</text>`;
+    }
+
+    svg.innerHTML = out;
+    if (note) {
+      note.textContent = msg;
+      note.style.color = warn ? "#fbbf24" : "#94a3b8";
+    }
+  }
+
+  async function submitCreateShape() {
+    const kind = state.activeShapeTab;
+    const zeroRef = $("selShapeZeroRef") ? $("selShapeZeroRef").value : "none";
+    let payload = { kind, zeroRef };
+    if (kind === "circle") {
+      payload.outerD = pNum("shCirOuter");
+      payload.innerD = pNum("shCirInner");
+      payload.boltCount = Math.floor(pNum("shCirBolts"));
+      payload.boltHoleD = pNum("shCirBoltD");
+      payload.pcd = pNum("shCirPcd");
+    } else if (kind === "rect") {
+      payload.width = pNum("shRectW");
+      payload.height = pNum("shRectH");
+      payload.centerHoleD = pNum("shRectCenterD");
+      payload.centerX = pNum("shRectCenterX");
+      payload.centerY = pNum("shRectCenterY");
+      payload.boltHoleD = pNum("shRectBoltD");
+      payload.boltMarginX = pNum("shRectMarginX");
+      payload.boltMarginY = pNum("shRectMarginY");
+    } else if (kind === "triangle") {
+      payload.side1 = pNum("shTriS1");
+      payload.side2 = pNum("shTriS2");
+      payload.singleOnly = !!($("shTriSingle") && $("shTriSingle").checked);
+    }
+
+    haptic(25);
+    $("btnShapeCreate").disabled = true;
+    $("btnShapeCreate").textContent = "⏳ Đang tạo & nạp...";
+    try {
+      const r = await apiJson("/api/shape/create", payload);
+      if (r.ok) {
+        closeModal("modalCreateShape");
+        showToast("✅ " + (r.message || "Đã tạo hình & nạp lên 2DCutAhead!"));
+      } else {
+        showToast("❌ " + (r.error || "Không tạo được hình"));
+      }
+    } catch (e) {
+      showToast("❌ Lỗi: " + e.message);
+    } finally {
+      $("btnShapeCreate").disabled = false;
+      $("btnShapeCreate").textContent = "✨ Tạo & Nạp 2DCutAhead";
+    }
+  }
+
   function openModal(id) {
     const el = $(id);
     if (el) el.classList.remove("hidden");
+    if (id === "modalCreateShape") renderShapePreview();
   }
 
   function closeModal(id) {
@@ -1086,12 +1295,16 @@
         $("cfgTgToken").value = s.telegramBotToken || "";
         $("cfgTgChatId").value = s.telegramChatId || "";
         $("cfgGithubRepo").value = s.githubRepo || localStorage.getItem("cnc_github_repo") || "nhtu1997/remote-2dcutahead";
-        if ($("cfgSafeTrX")) $("cfgSafeTrX").value = s.safeTopRightX !== undefined ? s.safeTopRightX : 2050;
-        if ($("cfgSafeTrY")) $("cfgSafeTrY").value = s.safeTopRightY !== undefined ? s.safeTopRightY : 6200;
         if ($("cfgSafeTlX")) $("cfgSafeTlX").value = s.safeTopLeftX !== undefined ? s.safeTopLeftX : 0;
-        if ($("cfgSafeTlY")) $("cfgSafeTlY").value = s.safeTopLeftY !== undefined ? s.safeTopLeftY : 6200;
+        if ($("cfgSafeTlY")) $("cfgSafeTlY").value = s.safeTopLeftY !== undefined ? s.safeTopLeftY : 0;
+        if ($("cfgSafeTrX")) $("cfgSafeTrX").value = s.safeTopRightX !== undefined ? s.safeTopRightX : 2050;
+        if ($("cfgSafeTrY")) $("cfgSafeTrY").value = s.safeTopRightY !== undefined ? s.safeTopRightY : 0;
+        if ($("cfgSafeBlX")) $("cfgSafeBlX").value = s.safeBottomLeftX !== undefined ? s.safeBottomLeftX : 0;
+        if ($("cfgSafeBlY")) $("cfgSafeBlY").value = s.safeBottomLeftY !== undefined ? s.safeBottomLeftY : 6200;
         if ($("cfgSafeBrX")) $("cfgSafeBrX").value = s.safeBottomRightX !== undefined ? s.safeBottomRightX : 2050;
-        if ($("cfgSafeBrY")) $("cfgSafeBrY").value = s.safeBottomRightY !== undefined ? s.safeBottomRightY : 0;
+        if ($("cfgSafeBrY")) $("cfgSafeBrY").value = s.safeBottomRightY !== undefined ? s.safeBottomRightY : 6200;
+        if ($("cfgUseOpcUa")) $("cfgUseOpcUa").checked = !!s.useOpcUa;
+        if ($("cfgOpcUaUrl")) $("cfgOpcUaUrl").value = s.opcUaUrl || "opc.tcp://127.0.0.1:4840/EMServer";
       }
       if (iRes) renderServerIpInfo(iRes);
     } catch (_) {}
@@ -1120,12 +1333,16 @@
       telegramBotToken: $("cfgTgToken").value.trim(),
       telegramChatId: $("cfgTgChatId").value.trim(),
       githubRepo: repo,
-      safeTopRightX: parseFloat($("cfgSafeTrX").value) || 0,
-      safeTopRightY: parseFloat($("cfgSafeTrY").value) || 0,
       safeTopLeftX: parseFloat($("cfgSafeTlX").value) || 0,
       safeTopLeftY: parseFloat($("cfgSafeTlY").value) || 0,
+      safeTopRightX: parseFloat($("cfgSafeTrX").value) || 0,
+      safeTopRightY: parseFloat($("cfgSafeTrY").value) || 0,
+      safeBottomLeftX: parseFloat($("cfgSafeBlX").value) || 0,
+      safeBottomLeftY: parseFloat($("cfgSafeBlY").value) || 0,
       safeBottomRightX: parseFloat($("cfgSafeBrX").value) || 0,
-      safeBottomRightY: parseFloat($("cfgSafeBrY").value) || 0
+      safeBottomRightY: parseFloat($("cfgSafeBrY").value) || 0,
+      useOpcUa: !!($("cfgUseOpcUa") && $("cfgUseOpcUa").checked),
+      opcUaUrl: $("cfgOpcUaUrl") ? $("cfgOpcUaUrl").value.trim() : "opc.tcp://127.0.0.1:4840/EMServer"
     };
     const np = $("cfgNewPin").value.trim();
     if (np.length >= 4) payload.newPin = np;
@@ -1459,17 +1676,38 @@
       if (fTab) fTab.click();
     };
 
-    // Active Safe Point Auto-Move buttons (3 corners)
+    // Active Safe Point Auto-Move buttons (4 corners)
     document.querySelectorAll("[data-safepos]").forEach((btn) => {
       btn.addEventListener("click", () => triggerSafeMove(btn.dataset.safepos));
     });
-    // Placeholder buttons (Tạo hình) — ready for next phase activation
-    document.querySelectorAll("[data-shape]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        haptic(20);
-        showToast("⬜⭕ " + btn.dataset.shape + ": Nút đã sẵn sàng — sẽ nối lệnh tạo hình ở bước tiếp theo!");
-      });
+
+    // Parametric Shape Builder tabs, live preview & submit
+    document.querySelectorAll("[data-shapetab]").forEach((btn) => {
+      btn.addEventListener("click", () => switchShapeTab(btn.dataset.shapetab));
     });
+    [
+      "shCirOuter", "shCirInner", "shCirBolts", "shCirBoltD", "shCirPcd",
+      "shRectW", "shRectH", "shRectCenterD", "shRectCenterX", "shRectCenterY", "shRectBoltD", "shRectMarginX", "shRectMarginY",
+      "shTriS1", "shTriS2"
+    ].forEach((id) => {
+      const el = $(id);
+      if (el) el.addEventListener("input", renderShapePreview);
+    });
+    if ($("shTriSingle")) $("shTriSingle").addEventListener("change", renderShapePreview);
+    if ($("btnShapeCreate")) $("btnShapeCreate").onclick = submitCreateShape;
+
+    // OPC UA connection test
+    if ($("btnTestOpcUa")) {
+      $("btnTestOpcUa").onclick = async () => {
+        $("opcUaStatus").textContent = "⏳ Đang kiểm tra kết nối OPC UA...";
+        try {
+          const r = await apiJson("/api/opcua/test", { opcUaUrl: $("cfgOpcUaUrl").value.trim() });
+          $("opcUaStatus").textContent = (r.ok ? "✅ " : "❌ ") + (r.message || "");
+        } catch (e) {
+          $("opcUaStatus").textContent = "❌ Lỗi: " + e.message;
+        }
+      };
+    }
 
     // Zero Ref 9 points
     document.querySelectorAll("[data-zeroref]").forEach((btn) => {

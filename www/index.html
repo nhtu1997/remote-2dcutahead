@@ -138,7 +138,7 @@
         <div class="card quick-cnc-strip">
           <div class="card-title">Thao tác nhanh</div>
           <div class="quick-cnc-grid2">
-            <button class="btn btn-secondary btn-sm" data-open-modal="modalSafePos">🛡 Về Điểm An Toàn<br><small>Trên Phải / Trên Trái / Dưới Phải</small></button>
+            <button class="btn btn-secondary btn-sm" data-open-modal="modalSafePos">🛡 Về Điểm An Toàn<br><small>Đủ 4 góc bàn cắt</small></button>
             <button class="btn btn-secondary btn-sm" data-open-modal="modalEdge">📐 Chế độ Tìm cạnh<br><small>Auto / Tay / Tròn</small></button>
           </div>
         </div>
@@ -202,7 +202,7 @@
             <button class="wf-btn" data-open-modal="modalScale">📏 Scale kích thước<small>Rộng × Cao + Khóa</small></button>
             <button class="wf-btn" id="btnWfGoFiles">📂 Chọn Bản vẽ/Thép<small>Nạp 1 chạm</small></button>
             <button class="wf-btn" data-open-modal="modalTransform">🔄 Xoay / Lật<small>45° / 90° / 180°</small></button>
-            <button class="wf-btn" data-open-modal="modalCreateShape">⬜⭕ Tạo hình<small>Vuông / Tròn</small></button>
+            <button class="wf-btn" data-open-modal="modalCreateShape">⬜⭕📐 Tạo hình<small>Tròn / Bản mã / Ke tam giác</small></button>
             <button class="wf-btn" data-open-modal="modalEdge">📐 Edge Detect<small>Auto / P1-P2 / Tròn</small></button>
           </div>
           <button class="wf-btn wf-btn-wide" data-open-modal="modalZeroRef">🎯 Gốc Zero Ref <small>(9 vị trí gốc tương đối)</small></button>
@@ -343,25 +343,46 @@
         </div>
 
         <div class="card">
-          <div class="card-title">🛡 Tọa độ 3 Điểm An Toàn (mm)</div>
+          <div class="card-title">🛡 Tọa độ 4 Điểm An Toàn (mm)</div>
           <div class="info-note" style="margin-top:0;margin-bottom:8px;">
-            Máy sẽ tự nâng Z lên 0.00 rồi chạy X → Y đến tọa độ bên dưới.
-          </div>
-          <div class="safe-coord-row">
-            <span class="safe-coord-lbl">↗ Trên Phải</span>
-            <input id="cfgSafeTrX" type="text" inputmode="decimal" placeholder="X (2050)" />
-            <input id="cfgSafeTrY" type="text" inputmode="decimal" placeholder="Y (6200)" />
+            Đúng hướng nhìn bàn cắt (Y=0 ở Trên, Y=6200 ở Dưới). Máy tự nâng Z an toàn rồi chạy X → Y.
           </div>
           <div class="safe-coord-row">
             <span class="safe-coord-lbl">↖ Trên Trái</span>
             <input id="cfgSafeTlX" type="text" inputmode="decimal" placeholder="X (0)" />
-            <input id="cfgSafeTlY" type="text" inputmode="decimal" placeholder="Y (6200)" />
+            <input id="cfgSafeTlY" type="text" inputmode="decimal" placeholder="Y (0)" />
+          </div>
+          <div class="safe-coord-row">
+            <span class="safe-coord-lbl">↗ Trên Phải</span>
+            <input id="cfgSafeTrX" type="text" inputmode="decimal" placeholder="X (2050)" />
+            <input id="cfgSafeTrY" type="text" inputmode="decimal" placeholder="Y (0)" />
+          </div>
+          <div class="safe-coord-row">
+            <span class="safe-coord-lbl">↙ Dưới Trái</span>
+            <input id="cfgSafeBlX" type="text" inputmode="decimal" placeholder="X (0)" />
+            <input id="cfgSafeBlY" type="text" inputmode="decimal" placeholder="Y (6200)" />
           </div>
           <div class="safe-coord-row">
             <span class="safe-coord-lbl">↘ Dưới Phải</span>
             <input id="cfgSafeBrX" type="text" inputmode="decimal" placeholder="X (2050)" />
-            <input id="cfgSafeBrY" type="text" inputmode="decimal" placeholder="Y (0)" />
+            <input id="cfgSafeBrY" type="text" inputmode="decimal" placeholder="Y (6200)" />
           </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">🔌 Giao thức OPC UA (Tùy chọn chạy ngầm)</div>
+          <label class="switch-row">
+            <span>Ưu tiên OPC UA cho Nạp file / Start / Pause / Stop (tự lùi về UI nếu lỗi)</span>
+            <input id="cfgUseOpcUa" type="checkbox" />
+          </label>
+          <div class="form-group">
+            <label>Địa chỉ OPC UA Server trên PC</label>
+            <input id="cfgOpcUaUrl" type="text" placeholder="opc.tcp://127.0.0.1:4840/EMServer" />
+          </div>
+          <div class="btn-row">
+            <button id="btnTestOpcUa" class="btn btn-secondary btn-sm">🔌 Kiểm tra kết nối OPC UA</button>
+          </div>
+          <div id="opcUaStatus" class="info-note"></div>
         </div>
 
         <div class="card">
@@ -388,7 +409,7 @@
         <div class="card">
           <div class="card-title">Cập nhật App Android từ GitHub</div>
           <div class="info-note">
-            Phiên bản hiện tại: <strong id="lblAppVersion">v1.4.0</strong>
+            Phiên bản hiện tại: <strong id="lblAppVersion">v1.5.0</strong>
             <span id="lblPlatformTag" class="badge">Web</span>
           </div>
           <div class="form-group">
@@ -415,23 +436,27 @@
 
   <!-- ========== WORKFLOW MODALS ========== -->
 
-  <!-- MODAL: VỀ ĐIỂM AN TOÀN (3 CORNERS - ACTIVE CLOSED-LOOP AUTO MOVE) -->
+  <!-- MODAL: VỀ ĐIỂM AN TOÀN (4 CORNERS - MATCHING OPERATOR VIEW) -->
   <div id="modalSafePos" class="modal-backdrop hidden">
     <div class="modal-box">
-      <h3>🛡 Về Điểm An Toàn</h3>
-      <p>Chọn góc an toàn để máy <strong>tự nâng trục Z lên 0.00</strong> rồi di chuyển X → Y tới tọa độ chuẩn (có thể bấm <strong>⏹ DỪNG / HỦY</strong> bất cứ lúc nào):</p>
-      <div class="safe-grid">
-        <button class="btn btn-primary btn-block safe-corner-btn" data-safepos="top_right">
-          <span>↗ Góc Trên Bên Phải</span>
-          <small id="lblSafeTR">X: 2050.0 • Y: 6200.0</small>
+      <h3>🛡 Về Điểm An Toàn (4 Góc)</h3>
+      <p>Chọn 1 trong 4 góc bàn cắt (máy tự nâng Z an toàn rồi chạy X → Y; có thể bấm <strong>⏹ DỪNG / HỦY</strong> bất cứ lúc nào):</p>
+      <div class="safe-grid-2x2">
+        <button class="btn btn-primary safe-corner-btn" data-safepos="top_left">
+          <span>↖ Trên Trái</span>
+          <small id="lblSafeTL">X: 0 • Y: 0</small>
         </button>
-        <button class="btn btn-primary btn-block safe-corner-btn" data-safepos="top_left">
-          <span>↖ Góc Trên Bên Trái</span>
-          <small id="lblSafeTL">X: 0.0 • Y: 6200.0</small>
+        <button class="btn btn-primary safe-corner-btn" data-safepos="top_right">
+          <span>↗ Trên Phải</span>
+          <small id="lblSafeTR">X: 2050 • Y: 0</small>
         </button>
-        <button class="btn btn-primary btn-block safe-corner-btn" data-safepos="bottom_right">
-          <span>↘ Góc Dưới Bên Phải</span>
-          <small id="lblSafeBR">X: 2050.0 • Y: 0.0</small>
+        <button class="btn btn-primary safe-corner-btn" data-safepos="bottom_left">
+          <span>↙ Dưới Trái</span>
+          <small id="lblSafeBL">X: 0 • Y: 6200</small>
+        </button>
+        <button class="btn btn-primary safe-corner-btn" data-safepos="bottom_right">
+          <span>↘ Dưới Phải</span>
+          <small id="lblSafeBR">X: 2050 • Y: 6200</small>
         </button>
       </div>
       <div class="modal-actions" style="margin-top:12px;">
@@ -441,17 +466,131 @@
     </div>
   </div>
 
-  <!-- MODAL: TẠO HÌNH (VUÔNG / TRÒN - PENDING ACTIVATION) -->
+  <!-- MODAL: TẠO HÌNH THAM SỐ 1 CHẠM (MẶT BÍCH TRÒN / BẢN MÃ VUÔNG / KE TAM GIÁC) -->
   <div id="modalCreateShape" class="modal-backdrop hidden">
-    <div class="modal-box">
-      <h3>⬜⭕ Tạo hình nhanh</h3>
-      <p>Chọn loại hình muốn tạo trên 2DCutAhead2.0 (tạm thời thêm sẵn nút, sẽ nối lệnh chi tiết ở bước sau):</p>
-      <div class="edge-grid">
-        <button class="btn btn-secondary btn-sm" data-shape="Hình Vuông / Chữ nhật">⬜ Hình Vuông<br><small style="opacity:0.7">(Chờ kích hoạt)</small></button>
-        <button class="btn btn-secondary btn-sm" data-shape="Hình Tròn">⭕ Hình Tròn<br><small style="opacity:0.7">(Chờ kích hoạt)</small></button>
+    <div class="modal-box modal-shape">
+      <h3>✨ Tạo Hình Chuẩn &amp; Nạp Ngay</h3>
+
+      <div class="shape-tabs">
+        <button class="shape-tab active" data-shapetab="circle">⭕ Hình Tròn</button>
+        <button class="shape-tab" data-shapetab="rect">⬜ Bản Mã</button>
+        <button class="shape-tab" data-shapetab="triangle">📐 Ke Tam Giác</button>
       </div>
-      <div class="modal-actions" style="margin-top:12px;">
-        <button class="btn btn-danger btn-sm" data-close-modal="modalCreateShape">Đóng</button>
+
+      <!-- LIVE 2D CAD PREVIEW -->
+      <div class="shape-preview-wrap">
+        <svg id="shapePreviewSvg" viewBox="0 0 260 165" preserveAspectRatio="xMidYMid meet"></svg>
+        <div id="shapePreviewNote" class="shape-preview-note">Ô để 0 sẽ không vẽ lỗ</div>
+      </div>
+
+      <!-- FORM 1: HÌNH TRÒN / MẶT BÍCH -->
+      <div id="shapeForm-circle" class="shape-form">
+        <div class="shape-grid2">
+          <div class="form-group">
+            <label>Đường kính ngoài (mm)*</label>
+            <input id="shCirOuter" type="text" inputmode="decimal" value="200" />
+          </div>
+          <div class="form-group">
+            <label>ĐK trong (0 = không lỗ)</label>
+            <input id="shCirInner" type="text" inputmode="decimal" value="0" />
+          </div>
+          <div class="form-group">
+            <label>Số lỗ ốc (0 = không lỗ)</label>
+            <input id="shCirBolts" type="text" inputmode="numeric" value="0" />
+          </div>
+          <div class="form-group">
+            <label>ĐK lỗ ốc (mm)</label>
+            <input id="shCirBoltD" type="text" inputmode="decimal" value="0" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Đường kính tim lỗ ốc PCD (mm)</label>
+          <input id="shCirPcd" type="text" inputmode="decimal" value="0" />
+        </div>
+      </div>
+
+      <!-- FORM 2: HÌNH VUÔNG / CHỮ NHẬT / BẢN MÃ -->
+      <div id="shapeForm-rect" class="shape-form hidden">
+        <div class="shape-grid2">
+          <div class="form-group">
+            <label>Chiều Rộng X (mm)*</label>
+            <input id="shRectW" type="text" inputmode="decimal" value="150" />
+          </div>
+          <div class="form-group">
+            <label>Chiều Dài Y (mm)*</label>
+            <input id="shRectH" type="text" inputmode="decimal" value="200" />
+          </div>
+        </div>
+        <div class="shape-subhdr">Lỗ tròn giữa (để 0 = không có)</div>
+        <div class="shape-grid3">
+          <div class="form-group">
+            <label>ĐK lỗ (mm)</label>
+            <input id="shRectCenterD" type="text" inputmode="decimal" value="0" />
+          </div>
+          <div class="form-group">
+            <label>Tim trái (0=giữa)</label>
+            <input id="shRectCenterX" type="text" inputmode="decimal" value="0" />
+          </div>
+          <div class="form-group">
+            <label>Tim dưới (0=giữa)</label>
+            <input id="shRectCenterY" type="text" inputmode="decimal" value="0" />
+          </div>
+        </div>
+        <div class="shape-subhdr">4 lỗ ốc 4 góc (để 0 = không có)</div>
+        <div class="shape-grid3">
+          <div class="form-group">
+            <label>ĐK lỗ ốc</label>
+            <input id="shRectBoltD" type="text" inputmode="decimal" value="0" />
+          </div>
+          <div class="form-group">
+            <label>Mép ngang</label>
+            <input id="shRectMarginX" type="text" inputmode="decimal" value="0" />
+          </div>
+          <div class="form-group">
+            <label>Mép dọc (0=ngang)</label>
+            <input id="shRectMarginY" type="text" inputmode="decimal" value="0" />
+          </div>
+        </div>
+      </div>
+
+      <!-- FORM 3: KE TAM GIÁC (GHÉP ĐÔI + ĐƯỜNG CẮT CHÉO) -->
+      <div id="shapeForm-triangle" class="shape-form hidden">
+        <div class="shape-grid2">
+          <div class="form-group">
+            <label>Cạnh 1 - Dọc (mm)*</label>
+            <input id="shTriS1" type="text" inputmode="decimal" value="100" />
+          </div>
+          <div class="form-group">
+            <label>Cạnh 2 - Ngang (mm)*</label>
+            <input id="shTriS2" type="text" inputmode="decimal" value="150" />
+          </div>
+        </div>
+        <label class="switch-row" style="margin-bottom:8px;">
+          <span>Chỉ 1 tam giác đơn (tắt = ghép đôi hình chữ nhật + đường cắt chéo)</span>
+          <input id="shTriSingle" type="checkbox" />
+        </label>
+      </div>
+
+      <!-- ZERO REF OPTION INSIDE SHAPE BUILDER -->
+      <div class="form-group" style="margin-top:4px;">
+        <label>🎯 Chọn gốc Zero Ref áp dụng ngay</label>
+        <select id="selShapeZeroRef" class="select-sm" style="width:100%;padding:8px;">
+          <option value="none">Giữ nguyên mặc định</option>
+          <option value="Center" selected>Center (Chính giữa — khuyên cho hình tròn)</option>
+          <option value="Top Right">Top Right (Trên-Phải)</option>
+          <option value="Top Left">Top Left (Trên-Trái)</option>
+          <option value="Bottom Right">Bottom Right (Dưới-Phải)</option>
+          <option value="Bottom Left">Bottom Left (Dưới-Trái)</option>
+          <option value="Top">Top (Trên)</option>
+          <option value="Bottom">Bottom (Dưới)</option>
+          <option value="Left">Left (Trái)</option>
+          <option value="Right">Right (Phải)</option>
+        </select>
+      </div>
+
+      <div class="modal-actions">
+        <button class="btn btn-primary btn-sm" id="btnShapeCreate" style="flex:1;">✨ Tạo &amp; Nạp 2DCutAhead</button>
+        <button class="btn btn-secondary btn-sm" data-close-modal="modalCreateShape">Đóng</button>
       </div>
     </div>
   </div>

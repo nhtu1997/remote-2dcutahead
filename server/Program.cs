@@ -40,12 +40,16 @@ namespace CncRemoteServer
         public int screenQuality = 55;
         public double screenScale = 0.85;
         public int screenFps = 30;
-        public double safeTopRightX = 2050.0;
-        public double safeTopRightY = 6200.0;
         public double safeTopLeftX = 0.0;
-        public double safeTopLeftY = 6200.0;
+        public double safeTopLeftY = 0.0;
+        public double safeTopRightX = 2050.0;
+        public double safeTopRightY = 0.0;
+        public double safeBottomLeftX = 0.0;
+        public double safeBottomLeftY = 6200.0;
         public double safeBottomRightX = 2050.0;
-        public double safeBottomRightY = 0.0;
+        public double safeBottomRightY = 6200.0;
+        public bool useOpcUa = false;
+        public string opcUaUrl = "opc.tcp://127.0.0.1:4840/EMServer";
     }
 
     public class AlarmEntry
@@ -92,6 +96,7 @@ namespace CncRemoteServer
         public int finishCount;
         public string currentFile;
         public bool hasAlarm;
+        public bool isStoppedBreakPoint;
         public List<AlarmEntry> alarms = new List<AlarmEntry>();
     }
 
@@ -141,7 +146,10 @@ namespace CncRemoteServer
 
     class Program
     {
-        public const string SERVER_VERSION = "1.4.0";
+        public const string SERVER_VERSION = "1.5.0";
+
+        // Real-time AheadLog watcher flag: distinguishes true Pause vs Stopped/Editable BreakPoint (both report Modbus state=5!)
+        static volatile bool _isStoppedEditable = true;
 
         static string BaseDir;
         static string WwwDir;
@@ -230,6 +238,9 @@ namespace CncRemoteServer
             // Start background workers
             Thread tModbus = new Thread(ModbusPollLoop) { IsBackground = true };
             tModbus.Start();
+
+            Thread tLogWatch = new Thread(AheadLogWatcherLoop) { IsBackground = true };
+            tLogWatch.Start();
 
             Thread tWatchdog = new Thread(KeyWatchdogLoop) { IsBackground = true };
             tWatchdog.Start();
@@ -564,6 +575,9 @@ namespace CncRemoteServer
                         }
                     }
 
+                    bool stoppedBp = (ir[1] == 5) && (ir[0] == 7 || _isStoppedEditable);
+                    string resolvedStateName = stoppedBp ? "Sẵn sàng" : GetStateName(ir[1]);
+
                     TelemetrySnapshot snap = new TelemetrySnapshot
                     {
                         modbusOnline = true,
@@ -572,7 +586,8 @@ namespace CncRemoteServer
                         mode = ir[0],
                         modeName = GetModeName(ir[0]),
                         state = ir[1],
-                        stateName = GetStateName(ir[1]),
+                        stateName = resolvedStateName,
+                        isStoppedBreakPoint = stoppedBp,
                         power = ir[2],
                         freq = ir[3],
                         duty = ir[4],
@@ -662,8 +677,8 @@ namespace CncRemoteServer
             _prevActiveAlarms.Clear();
             foreach (int id in currentAlarmIds) _prevActiveAlarms.Add(id);
 
-            // 2. Check Running -> Pause
-            if (_prevState == 2 && snap.state == 5)
+            // 2. Check Running -> Pause (skip if Stop already switched machine to Editable/Stopped mode!)
+            if (_prevState == 2 && snap.state == 5 && !snap.isStoppedBreakPoint)
             {
                 AddAlert("warn", "PAUSED", "Máy CNC đã TẠM DỪNG (Pause)", "File: " + snap.currentFile + " | Tiến độ: " + snap.progress + "% | Thời gian: " + Math.Round(snap.procTime, 1) + "s");
             }
@@ -1154,6 +1169,76 @@ namespace CncRemoteServer
             }
         }
 
+        // ==================== AHEADLOG REALTIME STATE TRACKER (0% CPU TAIL) ====================
+        static void ProcessAheadLogLineForState(string line)
+        {
+            if (string.IsNullOrEmpty(line)) return;
+            if (line.IndexOf("Nesting in Editable mode!", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("Stop in Cutting process", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                line.IndexOf("Stop in Manual", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                _isStoppedEditable = true;
+            }
+            else if (line.IndexOf("Pause in normal cutting", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     line.IndexOf("Send start command to kernel", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     line.IndexOf("Send continue command to CNC and PLC", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     line.IndexOf("Nesting in Read-only mode!", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                _isStoppedEditable = false;
+            }
+        }
+
+        static void AheadLogWatcherLoop()
+        {
+            long lastPos = 0;
+            bool initialized = false;
+            while (true)
+            {
+                try
+                {
+                    string logPath = Config.aheadLogPath;
+                    if (!string.IsNullOrEmpty(logPath) && File.Exists(logPath))
+                    {
+                        using (FileStream fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                        {
+                            long len = fs.Length;
+                            if (!initialized)
+                            {
+                                long start = Math.Max(0, len - 16384);
+                                fs.Seek(start, SeekOrigin.Begin);
+                                using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                                {
+                                    if (start > 0) sr.ReadLine();
+                                    string l;
+                                    while ((l = sr.ReadLine()) != null) ProcessAheadLogLineForState(l);
+                                }
+                                lastPos = len;
+                                initialized = true;
+                            }
+                            else
+                            {
+                                if (len < lastPos) lastPos = 0; // Log rotated
+                                if (len > lastPos)
+                                {
+                                    fs.Seek(lastPos, SeekOrigin.Begin);
+                                    using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
+                                    {
+                                        string l;
+                                        while ((l = sr.ReadLine()) != null) ProcessAheadLogLineForState(l);
+                                    }
+                                    lastPos = len;
+                                }
+                            }
+                        }
+                    }
+                }
+                catch { }
+                Thread.Sleep(200);
+            }
+        }
+
+        static bool GetIsStoppedEditable() { return _isStoppedEditable; }
+
         // ==================== WEBSOCKET REALTIME CONTROL (<5ms) ====================
         static TelemetrySnapshot GetTelemetryCopy()
         {
@@ -1166,8 +1251,9 @@ namespace CncRemoteServer
             {
                 return new Dictionary<string, object>
                 {
-                    { "top_right", new Dictionary<string, object> { { "label", "Góc Trên Bên Phải" }, { "x", Config.safeTopRightX }, { "y", Config.safeTopRightY } } },
                     { "top_left", new Dictionary<string, object> { { "label", "Góc Trên Bên Trái" }, { "x", Config.safeTopLeftX }, { "y", Config.safeTopLeftY } } },
+                    { "top_right", new Dictionary<string, object> { { "label", "Góc Trên Bên Phải" }, { "x", Config.safeTopRightX }, { "y", Config.safeTopRightY } } },
+                    { "bottom_left", new Dictionary<string, object> { { "label", "Góc Dưới Bên Trái" }, { "x", Config.safeBottomLeftX }, { "y", Config.safeBottomLeftY } } },
                     { "bottom_right", new Dictionary<string, object> { { "label", "Góc Dưới Bên Phải" }, { "x", Config.safeBottomRightX }, { "y", Config.safeBottomRightY } } }
                 };
             }
@@ -1189,6 +1275,8 @@ namespace CncRemoteServer
             outObj["version"] = SERVER_VERSION;
             outObj["safeMove"] = UiBot.GetSafeMoveState();
             outObj["safePoints"] = BuildSafePointsDict();
+            outObj["useOpcUa"] = Config.useOpcUa;
+            outObj["opcUaConnected"] = OpcUaBridge.IsConnected;
             return outObj;
         }
 
@@ -1274,7 +1362,7 @@ namespace CncRemoteServer
                     else if (t == "tap")
                     {
                         int k = GetInt(cmd, "k", -1);
-                        if (k >= 0 && k <= 31) resObj = UiBot.TapControlKey(k);
+                        if (k >= 0 && k <= 31) resObj = UiBot.TapControlKey(k, GetTelemetryCopy(), _isStoppedEditable, Config.useOpcUa, Config.opcUaUrl);
                     }
                     else if (t == "mod")
                     {
@@ -1363,6 +1451,25 @@ namespace CncRemoteServer
                     WriteJson(res, BuildServerInfo());
                     return;
                 }
+                // Localhost-only helper so 2DCutAhead2.0 OPC UA DownLoadNCFileFromUrl can fetch DXF/TXT locally
+                if (path == "/api/opc-file" && req.HttpMethod == "GET")
+                {
+                    if (req.RemoteEndPoint == null || !IPAddress.IsLoopback(req.RemoteEndPoint.Address))
+                    {
+                        res.StatusCode = 403; res.Close(); return;
+                    }
+                    string fname = SanitizeFileName(req.QueryString["f"] ?? "");
+                    string relPath = req.QueryString["rel"] ?? "";
+                    string full = !string.IsNullOrEmpty(relPath) ? ResolveSafePath(relPath) : Path.Combine(Path.Combine(Config.uploadDir, "_AutoShapes"), fname);
+                    if (string.IsNullOrEmpty(full) || !File.Exists(full)) { res.StatusCode = 404; res.Close(); return; }
+                    byte[] bytes = File.ReadAllBytes(full);
+                    res.ContentType = "application/octet-stream";
+                    res.Headers["Content-Disposition"] = "attachment; filename=\"" + Path.GetFileName(full) + "\"";
+                    res.ContentLength64 = bytes.Length;
+                    res.OutputStream.Write(bytes, 0, bytes.Length);
+                    res.Close();
+                    return;
+                }
                 if (path == "/api/auth/login" && req.HttpMethod == "POST")
                 {
                     Dictionary<string, object> body = ReadJsonBody(req);
@@ -1445,7 +1552,7 @@ namespace CncRemoteServer
                     Dictionary<string, object> body = ReadJsonBody(req);
                     int idx = GetInt(body, "keyIndex", -1);
                     if (idx < 0 || idx > 31) { res.StatusCode = 400; WriteJson(res, Err("Invalid keyIndex")); return; }
-                    WriteJson(res, UiBot.TapControlKey(idx));
+                    WriteJson(res, UiBot.TapControlKey(idx, GetTelemetryCopy(), _isStoppedEditable, Config.useOpcUa, Config.opcUaUrl));
                     return;
                 }
 
@@ -1469,7 +1576,7 @@ namespace CncRemoteServer
                     return;
                 }
 
-                // ---- Closed-Loop Safe Point Auto-Move ----
+                // ---- Closed-Loop Safe Point Auto-Move (4 Corners) ----
                 if (path == "/api/safe-move" && req.HttpMethod == "POST")
                 {
                     Dictionary<string, object> body = ReadJsonBody(req);
@@ -1478,12 +1585,30 @@ namespace CncRemoteServer
                     string label = "";
                     lock (ConfigLock)
                     {
-                        if (target == "top_right") { label = "Góc Trên Bên Phải"; tx = Config.safeTopRightX; ty = Config.safeTopRightY; }
-                        else if (target == "top_left") { label = "Góc Trên Bên Trái"; tx = Config.safeTopLeftX; ty = Config.safeTopLeftY; }
+                        if (target == "top_left") { label = "Góc Trên Bên Trái"; tx = Config.safeTopLeftX; ty = Config.safeTopLeftY; }
+                        else if (target == "top_right") { label = "Góc Trên Bên Phải"; tx = Config.safeTopRightX; ty = Config.safeTopRightY; }
+                        else if (target == "bottom_left") { label = "Góc Dưới Bên Trái"; tx = Config.safeBottomLeftX; ty = Config.safeBottomLeftY; }
                         else if (target == "bottom_right") { label = "Góc Dưới Bên Phải"; tx = Config.safeBottomRightX; ty = Config.safeBottomRightY; }
                         else { res.StatusCode = 400; WriteJson(res, Err("Điểm an toàn không hợp lệ: " + target)); return; }
                     }
-                    WriteJson(res, UiBot.StartSafeMove(target, label, tx, ty, GetTelemetryCopy));
+                    WriteJson(res, UiBot.StartSafeMove(target, label, tx, ty, GetTelemetryCopy, GetIsStoppedEditable));
+                    return;
+                }
+
+                // ---- Parametric DXF Shape Generator (Circle/Flange, Rect/Baseplate, Triangle Gusset) ----
+                if (path == "/api/shape/create" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    WriteJson(res, UiBot.CreateAndLoadShape(Config.uploadDir, body, Config.useOpcUa, Config.opcUaUrl, "http://127.0.0.1:" + Config.port));
+                    return;
+                }
+
+                // ---- OPC UA Connection Test ----
+                if (path == "/api/opcua/test" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    string url = GetStr(body, "opcUaUrl", Config.opcUaUrl).Trim();
+                    WriteJson(res, OpcUaBridge.TestConnection(url));
                     return;
                 }
 
@@ -1792,6 +1917,16 @@ namespace CncRemoteServer
                         string rel = GetStr(body, "path", "");
                         string full = ResolveSafePath(rel);
                         if (full == null) { res.StatusCode = 400; WriteJson(res, Err("Đường dẫn file không hợp lệ")); return; }
+                        if (Config.useOpcUa && !GetBool(body, "addParts", false))
+                        {
+                            string dlUrl = "http://127.0.0.1:" + Config.port + "/api/opc-file?rel=" + Uri.EscapeDataString(rel);
+                            string opcErr;
+                            if (OpcUaBridge.TryLoadFileUrl(Config.opcUaUrl, dlUrl, out opcErr))
+                            {
+                                WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "message", "Đã nạp bản vẽ qua OPC UA: " + Path.GetFileName(full) } });
+                                return;
+                            }
+                        }
                         body["fullPath"] = full;
                     }
                     else if (action == "import-steel")
@@ -1824,12 +1959,16 @@ namespace CncRemoteServer
                             { "screenQuality", Config.screenQuality },
                             { "screenScale", Config.screenScale },
                             { "screenFps", Config.screenFps },
-                            { "safeTopRightX", Config.safeTopRightX },
-                            { "safeTopRightY", Config.safeTopRightY },
                             { "safeTopLeftX", Config.safeTopLeftX },
                             { "safeTopLeftY", Config.safeTopLeftY },
+                            { "safeTopRightX", Config.safeTopRightX },
+                            { "safeTopRightY", Config.safeTopRightY },
+                            { "safeBottomLeftX", Config.safeBottomLeftX },
+                            { "safeBottomLeftY", Config.safeBottomLeftY },
                             { "safeBottomRightX", Config.safeBottomRightX },
-                            { "safeBottomRightY", Config.safeBottomRightY }
+                            { "safeBottomRightY", Config.safeBottomRightY },
+                            { "useOpcUa", Config.useOpcUa },
+                            { "opcUaUrl", Config.opcUaUrl }
                         };
                         WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "settings", cfg } });
                     }
@@ -1856,12 +1995,16 @@ namespace CncRemoteServer
                         if (body.ContainsKey("screenQuality")) Config.screenQuality = GetInt(body, "screenQuality", Config.screenQuality);
                         if (body.ContainsKey("screenScale")) Config.screenScale = GetDouble(body, "screenScale", Config.screenScale);
                         if (body.ContainsKey("screenFps")) Config.screenFps = GetInt(body, "screenFps", Config.screenFps);
-                        if (body.ContainsKey("safeTopRightX")) Config.safeTopRightX = GetDouble(body, "safeTopRightX", Config.safeTopRightX);
-                        if (body.ContainsKey("safeTopRightY")) Config.safeTopRightY = GetDouble(body, "safeTopRightY", Config.safeTopRightY);
                         if (body.ContainsKey("safeTopLeftX")) Config.safeTopLeftX = GetDouble(body, "safeTopLeftX", Config.safeTopLeftX);
                         if (body.ContainsKey("safeTopLeftY")) Config.safeTopLeftY = GetDouble(body, "safeTopLeftY", Config.safeTopLeftY);
+                        if (body.ContainsKey("safeTopRightX")) Config.safeTopRightX = GetDouble(body, "safeTopRightX", Config.safeTopRightX);
+                        if (body.ContainsKey("safeTopRightY")) Config.safeTopRightY = GetDouble(body, "safeTopRightY", Config.safeTopRightY);
+                        if (body.ContainsKey("safeBottomLeftX")) Config.safeBottomLeftX = GetDouble(body, "safeBottomLeftX", Config.safeBottomLeftX);
+                        if (body.ContainsKey("safeBottomLeftY")) Config.safeBottomLeftY = GetDouble(body, "safeBottomLeftY", Config.safeBottomLeftY);
                         if (body.ContainsKey("safeBottomRightX")) Config.safeBottomRightX = GetDouble(body, "safeBottomRightX", Config.safeBottomRightX);
                         if (body.ContainsKey("safeBottomRightY")) Config.safeBottomRightY = GetDouble(body, "safeBottomRightY", Config.safeBottomRightY);
+                        if (body.ContainsKey("useOpcUa")) Config.useOpcUa = GetBool(body, "useOpcUa", Config.useOpcUa);
+                        if (body.ContainsKey("opcUaUrl")) Config.opcUaUrl = GetStr(body, "opcUaUrl", Config.opcUaUrl).Trim();
                     }
                     EnsureUploadDir();
                     SaveConfig();

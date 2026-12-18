@@ -17,3 +17,7 @@ usage_tracker/usage_log.csv
 usage_tracker/usage_summary.txt
 usage_tracker/cat_thuc_te_*.txt
 *.log
+
+backups/
+
+usage_tracker/button_logs/

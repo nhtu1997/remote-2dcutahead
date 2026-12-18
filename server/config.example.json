@@ -16,10 +16,14 @@
   "screenQuality": 55,
   "screenScale": 0.85,
   "screenFps": 30,
-  "safeTopRightX": 2050.0,
-  "safeTopRightY": 6200.0,
   "safeTopLeftX": 0.0,
-  "safeTopLeftY": 6200.0,
+  "safeTopLeftY": 0.0,
+  "safeTopRightX": 2050.0,
+  "safeTopRightY": 0.0,
+  "safeBottomLeftX": 0.0,
+  "safeBottomLeftY": 6200.0,
   "safeBottomRightX": 2050.0,
-  "safeBottomRightY": 0.0
+  "safeBottomRightY": 6200.0,
+  "useOpcUa": false,
+  "opcUaUrl": "opc.tcp://127.0.0.1:4840/EMServer"
 }

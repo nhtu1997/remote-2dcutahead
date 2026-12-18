@@ -60,15 +60,15 @@ namespace CncRemoteServer
             { 6,  new PanelOffset(63,  608, "ClearALM(Stop)") },
             { 7,  new PanelOffset(177, 271, "Aiming") },
             { 8,  new PanelOffset(177, 728, "PtLOC") },
-            { 9,  new PanelOffset(289, 786, "Back") },
-            { 10, new PanelOffset(177, 786, "Forward") },
+            { 9,  new PanelOffset(289, 796, "Back") },
+            { 10, new PanelOffset(177, 796, "Forward") },
             { 11, new PanelOffset(75,  271, "LaserDot") },
             { 15, new PanelOffset(289, 271, "Shutter") },
             { 20, new PanelOffset(63,  668, "DryRun") },
             { 21, new PanelOffset(176, 392, "Y+") },
             { 22, new PanelOffset(28,  386, "Z+") },
             { 24, new PanelOffset(220, 438, "X-") },
-            { 25, new PanelOffset(63,  786, "Return0") },
+            { 25, new PanelOffset(63,  796, "Return0") },
             { 26, new PanelOffset(132, 438, "X+") },
             { 27, new PanelOffset(332, 540, "Fast") },
             { 28, new PanelOffset(296, 668, "Frame") },
@@ -80,19 +80,32 @@ namespace CncRemoteServer
         // ==================== DIRECT CONTROL PANEL (INSTANT <2ms PIXEL CLICKS) ====================
         public static Dictionary<string, object> TapControlKey(int keyIndex)
         {
+            return TapControlKey(keyIndex, null, false, false, "");
+        }
+
+        public static Dictionary<string, object> TapControlKey(int keyIndex, TelemetrySnapshot snap, bool isStoppedEditable, bool useOpcUa, string opcUaUrl)
+        {
             if (keyIndex == 3 || keyIndex == 1 || keyIndex == 6)
                 CancelSafeMove("Người dùng bấm Dừng/Tạm dừng");
+
+            // Optional OPC UA fast-path for Start (0), Pause (1), Stop (3) with automatic fallback to direct UI
+            if (useOpcUa && (keyIndex == 0 || keyIndex == 1 || keyIndex == 3))
+            {
+                string node = keyIndex == 0 ? "bOpcuaStart" : (keyIndex == 1 ? "bOpcuaPause" : "bOpcuaStop");
+                string opcErr;
+                if (OpcUaBridge.TrySendBoolCommand(opcUaUrl, node, out opcErr))
+                    return Ok("Đã gửi " + node + " qua OPC UA");
+                Console.WriteLine("[OPCUA] Fallback to UI for key #" + keyIndex + ": " + opcErr);
+            }
 
             lock (UiLock)
             {
                 try
                 {
-                    if (keyIndex == 16) return DoEdgeDetect("auto");
+                    // 1-tap Edge Seek (like physical remote Fn+EdgeSeek: opens Auto FindEdge & starts immediately!)
+                    if (keyIndex == 16) return DoEdgeDetect("auto_run");
+                    // 1-tap CAP Calib (verified from log 13_CAP_Calib: CNC tab -> (702,129) runs cmdCalibrate directly!)
                     if (keyIndex == 18) return DoCalibrate();
-
-                    PanelOffset po;
-                    if (!KeyPanelMap.TryGetValue(keyIndex, out po))
-                        return Fail("Phím #" + keyIndex + " chưa được gán trên bảng điều khiển.");
 
                     Rectangle winRect;
                     if (!FastFocus2DCut(out winRect)) return Fail("Không tìm thấy cửa sổ 2DCutAhead2.0");
@@ -100,10 +113,22 @@ namespace CncRemoteServer
                     // Release any active mouse hold before tapping another button
                     if (_activeHoldKey >= 0) ReleaseMouseHoldUnsafe("Tap key=" + keyIndex);
 
+                    // Smart Resume (key 2): in Auto Pause (mode=2, state=5, not stopped) Start button acts as Continue!
+                    // In BreakPoint (mode=7), Pt CONT (key 2) resumes from breakpoint!
+                    int effectiveKey = keyIndex;
+                    if (keyIndex == 2 && snap != null && snap.mode == 2 && snap.state == 5 && !isStoppedEditable)
+                    {
+                        effectiveKey = 0; // Start/Continue button sends cmdContinue in Auto Pause!
+                    }
+
+                    PanelOffset po;
+                    if (!KeyPanelMap.TryGetValue(effectiveKey, out po))
+                        return Fail("Phím #" + keyIndex + " chưa được gán trên bảng điều khiển.");
+
                     int px = winRect.Right - po.DxFromRight;
                     int py = winRect.Top + po.DyFromTop;
                     FastClickAt(px, py);
-                    Console.WriteLine("[CTRL] Tap #" + keyIndex + " (" + po.Label + ") @(" + px + "," + py + ")");
+                    Console.WriteLine("[CTRL] Tap #" + keyIndex + " -> " + po.Label + " @(" + px + "," + py + ")");
                     return Ok("Đã bấm " + po.Label);
                 }
                 catch (Exception ex)
@@ -371,7 +396,7 @@ namespace CncRemoteServer
             }
         }
 
-        public static Dictionary<string, object> StartSafeMove(string targetKey, string label, double targetX, double targetY, Func<TelemetrySnapshot> getTelemetry)
+        public static Dictionary<string, object> StartSafeMove(string targetKey, string label, double targetX, double targetY, Func<TelemetrySnapshot> getTelemetry, Func<bool> getIsStoppedEditable)
         {
             if (_safeMoveRunning)
                 return Fail("Máy đang chạy về Điểm An Toàn — hãy đợi hoàn tất hoặc bấm Hủy!");
@@ -381,8 +406,12 @@ namespace CncRemoteServer
                 return Fail("Chưa đọc được tọa độ Modbus từ 2DCutAhead2.0 — không thể chạy tự động!");
             if (init.hasAlarm || init.state == 3 || init.state == 6)
                 return Fail("Máy đang có báo động/lỗi — hãy Xóa lỗi trước khi về Điểm An Toàn!");
-            if (init.state != 4)
-                return Fail("Máy chưa ở trạng thái Sẵn sàng (hiện tại: " + init.stateName + ") — hãy bấm Dừng trước!");
+
+            // Allow Safe Move when Ready (state=4) OR Stopped in BreakPoint / Editable mode (mode=7 or stoppedEditable)!
+            bool isStopped = (getIsStoppedEditable != null && getIsStoppedEditable());
+            bool canMove = (init.state == 4) || (init.state == 5 && (init.mode == 7 || isStopped));
+            if (!canMove)
+                return Fail("Máy đang chạy hoặc tạm dừng cắt dở (" + init.stateName + ") — hãy bấm Dừng (Stop) trước!");
 
             // Clamp to physical table safe bounds (0..2050, 0..6200)
             targetX = Math.Max(0.0, Math.Min(2050.0, targetX));
@@ -425,12 +454,12 @@ namespace CncRemoteServer
                     SetCheckboxDirectUnsafe(winRect, 27, false);
                 }
 
-                // STEP 1: Lift Z safely to 0.00 FIRST before any X/Y gantry motion!
+                // STEP 1: Lift Z safely UP only if Z is lowered below -0.5 (rest Z is 0.00 or +2.00 on this machine!)
                 TelemetrySnapshot t0 = getTelemetry();
-                if (t0 != null && Math.Abs(t0.z) > 0.35)
+                if (t0 != null && t0.z < -0.5)
                 {
-                    SetSafeMoveStatus("⬆ Đang nâng trục Z lên mức an toàn 0.00 (hiện tại Z:" + t0.z.ToString("0.1") + ")...", false);
-                    string zErr = MoveAxisClosedLoop("Z", 0.0, 22, 30, 0.30, 0.0, 12000, false, getTelemetry, out turnedFastOn);
+                    SetSafeMoveStatus("⬆ Đang nâng trục Z lên mức an toàn (hiện tại Z:" + t0.z.ToString("0.1") + ")...", false);
+                    string zErr = MoveAxisClosedLoop("Z", 0.0, 22, 30, 0.35, 0.0, 12000, false, getTelemetry, out turnedFastOn);
                     if (zErr != null)
                     {
                         SetSafeMoveStatus("⏹ " + zErr, true);
@@ -560,7 +589,8 @@ namespace CncRemoteServer
                     }
                     else
                     {
-                        if (Math.Abs(cur) <= tolMm) return null;
+                        // Z rest position can be 0.00 or +2.00; stop immediately once Z >= -0.35!
+                        if (cur >= -tolMm) return null;
                     }
 
                     // Safety: wrong direction check (moved > 15mm FURTHER from target)
@@ -702,23 +732,67 @@ namespace CncRemoteServer
             Rectangle r;
             if (!Focus2DCut(out r)) return Fail("Không tìm thấy cửa sổ 2DCutAhead2.0");
 
-            // Try CNC tab -> Calibrate or Favorites -> Calibrate via UIA / Menu
-            AutomationElement calEl = FindByNameContains(Get2DCutRoot(), "Calib");
-            if (calEl != null)
+            // Verified from log 13_CAP_Calib_20261218_203215.txt:
+            // Switch to CNC tab (310, 40) -> click Auto Calibrate button (702, 129) -> runs Cmd:cmdCalibrate directly!
+            ClickAt(r.Left + 310, r.Top + 40);
+            Thread.Sleep(180);
+            ClickAt(r.Left + 702, r.Top + 129);
+            Console.WriteLine("[CTRL] CAP Calib -> CNC tab (310,40) -> AutoCalibrate (702,129)");
+            return Ok("Đã kích hoạt Cân chỉnh đầu cắt tự động (CAP Calib)!");
+        }
+
+        public static Dictionary<string, object> CreateAndLoadShape(string uploadDir, Dictionary<string, object> args, bool useOpcUa, string opcUaUrl, string localHttpBase)
+        {
+            string fullPath, summary;
+            Dictionary<string, object> gen = ShapeGenerator.Generate(uploadDir, args, out fullPath, out summary);
+            if (!gen.ContainsKey("ok") || !Convert.ToBoolean(gen["ok"])) return gen;
+
+            string zeroRef = GetStr(args, "zeroRef", "");
+            bool loadedViaOpc = false;
+
+            // Optional OPC UA silent load (downloads DXF from our local server into 2DCutAhead2.0 with zero mouse!)
+            if (useOpcUa && !string.IsNullOrEmpty(localHttpBase))
             {
-                ClickElement(calEl);
-                return Ok("Đã bấm Cân chỉnh (Calibrate)");
+                string dlUrl = localHttpBase.TrimEnd('/') + "/api/opc-file?f=" + Uri.EscapeDataString(Path.GetFileName(fullPath));
+                string opcErr;
+                if (OpcUaBridge.TryLoadFileUrl(opcUaUrl, dlUrl, out opcErr))
+                {
+                    loadedViaOpc = true;
+                    Thread.Sleep(700);
+                }
+                else
+                {
+                    Console.WriteLine("[OPCUA] Shape load fallback to UI: " + opcErr);
+                }
             }
-            // Fallback: switch to CNC tab and look for Calibration dialog/button
-            ClickAt(r.Left + 326, r.Top + 42);
-            Thread.Sleep(150);
-            AutomationElement cal2 = FindByNameContains(Get2DCutRoot(), "Calib");
-            if (cal2 != null)
+
+            if (!loadedViaOpc)
             {
-                ClickElement(cal2);
-                return Ok("Đã bấm Cân chỉnh (Calibrate)");
+                lock (UiLock)
+                {
+                    Dictionary<string, object> imp = DoImportDrawing(fullPath, false);
+                    if (!imp.ContainsKey("ok") || !Convert.ToBoolean(imp["ok"])) return imp;
+                }
+                Thread.Sleep(550);
             }
-            return Fail("Chưa tìm thấy nút Cân chỉnh trên thanh công cụ — hãy bấm trực tiếp trên tab Màn hình");
+
+            // Apply requested Zero Ref immediately if chosen!
+            if (!string.IsNullOrWhiteSpace(zeroRef) && !zeroRef.Equals("none", StringComparison.OrdinalIgnoreCase))
+            {
+                lock (UiLock)
+                {
+                    DoZeroRef(zeroRef, false);
+                }
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "fileName", Path.GetFileName(fullPath) },
+                { "fullPath", fullPath },
+                { "viaOpcUa", loadedViaOpc },
+                { "message", "Đã tạo & nạp: " + summary + (string.IsNullOrWhiteSpace(zeroRef) ? "" : (" (Zero: " + zeroRef + ")")) + (loadedViaOpc ? " [OPC UA]" : "") }
+            };
         }
 
         // ==================== WORKFLOW AUTOMATION ====================
@@ -755,12 +829,37 @@ namespace CncRemoteServer
             }
         }
 
+        private static bool DismissTipsDialogIfPresent(int timeoutMs)
+        {
+            AutomationElement tips = WaitForWindow("Tips", timeoutMs);
+            if (tips == null) return false;
+            AutomationElement btnNo = FindByExactName(tips, "No");
+            if (btnNo != null)
+            {
+                ClickElement(btnNo);
+                Thread.Sleep(200);
+                Console.WriteLine("[UI] Auto-dismissed 'Tips' dialog -> clicked No");
+                return true;
+            }
+            // Fallback coordinate from log 28_Hotkeys_All: No button at (994, 606) inside Tips Rect=(800,476)
+            System.Windows.Rect tr = tips.Current.BoundingRectangle;
+            if (tr.Width > 100 && tr.Height > 80)
+            {
+                ClickAt((int)tr.Left + 194, (int)tr.Top + 130);
+                Thread.Sleep(200);
+                return true;
+            }
+            return false;
+        }
+
         private static Dictionary<string, object> DoNewDrawing()
         {
             Rectangle r;
             if (!Focus2DCut(out r)) return Fail("Không tìm thấy cửa sổ 2DCutAhead2.0");
-            ClickAt(r.Left + 25, r.Top + 14);
-            return Ok("Đã bấm Tạo mới bản vẽ (New)");
+            // Verified from log 27_New_Drawing_20261218_204512.txt: New button is at (25, 34)
+            ClickAt(r.Left + 25, r.Top + 34);
+            DismissTipsDialogIfPresent(550);
+            return Ok("Đã Tạo mới bản vẽ (New)");
         }
 
         private static Dictionary<string, object> DoImportDrawing(string fullPath, bool addParts)
@@ -771,7 +870,20 @@ namespace CncRemoteServer
             Rectangle r;
             if (!Focus2DCut(out r)) return Fail("Không tìm thấy cửa sổ 2DCutAhead2.0");
 
-            ClickAt(r.Left + (addParts ? 86 : 53), r.Top + 14);
+            if (addParts)
+            {
+                ClickAt(r.Left + 86, r.Top + 34);
+            }
+            else
+            {
+                // Verified from log 28_Hotkeys_All: Ctrl+O opens Open dialog cleanly (after optional Tips->No)
+                NativeWin.keybd_event(0x11, 0, 0, UIntPtr.Zero);
+                NativeWin.keybd_event((byte)'O', 0, 0, UIntPtr.Zero);
+                Thread.Sleep(25);
+                NativeWin.keybd_event((byte)'O', 0, NativeWin.KEYEVENTF_KEYUP, UIntPtr.Zero);
+                NativeWin.keybd_event(0x11, 0, NativeWin.KEYEVENTF_KEYUP, UIntPtr.Zero);
+                DismissTipsDialogIfPresent(600);
+            }
 
             if (!FillAndConfirmFileDialog(fullPath, 3500))
                 return Fail("Không thấy hộp thoại Mở file bật lên (hãy kiểm tra màn hình 2DCutAhead2.0)");
@@ -855,7 +967,33 @@ namespace CncRemoteServer
             return Ok("Đã đặt gốc Zero Reference: " + position);
         }
 
-        private static Dictionary<string, object> DoScale(string width, string height, bool toggleLock, string center, bool openOnly)
+        private static bool IsScaleLockUnlocked(int lockCenterX, int lockCenterY)
+        {
+            // When unlocked, 2DCutAhead2.0 draws a bright RED 'X' across the padlock icon (verified on screenshot!)
+            try
+            {
+                using (Bitmap bmp = new Bitmap(22, 22, System.Drawing.Imaging.PixelFormat.Format24bppRgb))
+                {
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    {
+                        g.CopyFromScreen(lockCenterX - 11, lockCenterY - 11, 0, 0, new Size(22, 22), CopyPixelOperation.SourceCopy);
+                    }
+                    int redPixels = 0;
+                    for (int y = 0; y < 22; y++)
+                    {
+                        for (int x = 0; x < 22; x++)
+                        {
+                            Color c = bmp.GetPixel(x, y);
+                            if (c.R > 150 && c.G < 85 && c.B < 85) redPixels++;
+                        }
+                    }
+                    return redPixels >= 5;
+                }
+            }
+            catch { return false; }
+        }
+
+        private static Dictionary<string, object> DoScale(string width, string height, bool unlockFree, string center, bool openOnly)
         {
             Rectangle r;
             if (!Focus2DCut(out r)) return Fail("Không tìm thấy cửa sổ 2DCutAhead2.0");
@@ -863,63 +1001,72 @@ namespace CncRemoteServer
             AutomationElement dlg = WaitForWindow("Modify Size", 250);
             if (dlg == null)
             {
-                ClickAt(r.Left + 74, r.Top + 42);
-                Thread.Sleep(150);
-                ClickAt(r.Left + 122, r.Top + 95);
+                // Verified from log 20_Scale: Favorites (81, 54) -> Scale (123, 73)
+                ClickAt(r.Left + 81, r.Top + 54);
+                Thread.Sleep(130);
+                ClickAt(r.Left + 123, r.Top + 73);
                 dlg = WaitForWindow("Modify Size", 2500);
             }
             if (dlg == null) return Fail("Không mở được hộp thoại Scale (Modify Size) — hãy chắc chắn đã chọn bản vẽ!");
             if (openOnly) return Ok("Đã mở hộp thoại Scale (Modify Size)");
 
-            List<AutomationElement> edits = FindEnabledEditsSortedByX(dlg);
-            if (edits.Count >= 2)
-            {
-                System.Windows.Rect b0 = edits[0].Current.BoundingRectangle;
-                System.Windows.Rect b1 = edits[1].Current.BoundingRectangle;
+            System.Windows.Rect dr = dlg.Current.BoundingRectangle;
+            // Exact verified positions inside Modify Size Rect=(678,274,564x502) from logs 20_Scale:
+            // Width edit: (889, 468) -> (+211, +194); Lock icon: (1001, 468) -> (+323, +194); Height edit: (1085, 468) -> (+407, +194)
+            int wX = (int)dr.Left + 211;
+            int hX = (int)dr.Left + 407;
+            int rowY = (int)dr.Top + 194;
+            int lockX = (int)dr.Left + 323;
+            int lockY = (int)dr.Top + 194;
 
-                if (toggleLock)
+            // If user entered BOTH width and height OR checked unlockFree -> ensure aspect lock is UNLOCKED!
+            bool wantUnlocked = unlockFree || (!string.IsNullOrWhiteSpace(width) && !string.IsNullOrWhiteSpace(height));
+            if (wantUnlocked)
+            {
+                bool currentlyUnlocked = IsScaleLockUnlocked(lockX, lockY);
+                if (!currentlyUnlocked)
                 {
-                    int lockX = (int)((b0.Right + b1.Left) / 2.0) + 10;
-                    int lockY = (int)((b0.Top + b0.Bottom) / 2.0);
                     ClickAt(lockX, lockY);
                     Thread.Sleep(150);
                 }
+            }
 
-                if (!string.IsNullOrWhiteSpace(width))
-                {
-                    ClickElement(edits[0]);
-                    Thread.Sleep(80);
-                    SendCtrlAAndPaste(width.Trim());
-                    Thread.Sleep(100);
-                }
+            if (!string.IsNullOrWhiteSpace(width))
+            {
+                ClickAt(wX, rowY);
+                Thread.Sleep(70);
+                SendCtrlAAndPaste(width.Trim());
+                Thread.Sleep(90);
+            }
 
-                if (!string.IsNullOrWhiteSpace(height))
-                {
-                    ClickElement(edits[1]);
-                    Thread.Sleep(80);
-                    SendCtrlAAndPaste(height.Trim());
-                    Thread.Sleep(100);
-                }
+            if (!string.IsNullOrWhiteSpace(height))
+            {
+                ClickAt(hX, rowY);
+                Thread.Sleep(70);
+                SendCtrlAAndPaste(height.Trim());
+                Thread.Sleep(90);
             }
 
             if (!string.IsNullOrWhiteSpace(center))
             {
                 AutomationElement radio = FindByExactName(dlg, center);
-                if (radio != null) { ClickElement(radio); Thread.Sleep(100); }
+                if (radio != null) { ClickElement(radio); Thread.Sleep(90); }
             }
 
             AutomationElement btnOk = FindByExactName(dlg, "OK");
             if (btnOk != null) ClickElement(btnOk);
-            return Ok("Đã áp dụng Scale (" + width + " x " + height + " mm)");
+            else ClickAt((int)dr.Left + 409, (int)dr.Top + 466);
+            return Ok("Đã áp dụng Scale (" + width + " × " + height + " mm)");
         }
 
         private static Dictionary<string, object> DoTransform(string op)
         {
+            // Verified exact dropdown Y coordinates from log 22_Transform_20261218_204332.txt
             Dictionary<string, int> yMap = new Dictionary<string, int>
             {
-                { "flip_h", 244 }, { "flip_v", 275 }, { "flip", 306 },
-                { "rot_ccw45", 341 }, { "rot_cw45", 372 }, { "rot_ccw90", 403 },
-                { "rot_cw90", 434 }, { "rot_180", 465 }, { "rot_custom", 496 }
+                { "flip_h", 205 }, { "flip_v", 227 }, { "flip", 248 },
+                { "rot_ccw45", 282 }, { "rot_cw45", 310 }, { "rot_ccw90", 340 },
+                { "rot_cw90", 371 }, { "rot_180", 392 }, { "rot_custom", 415 }
             };
             Dictionary<string, string> labelMap = new Dictionary<string, string>
             {
@@ -933,14 +1080,15 @@ namespace CncRemoteServer
             Rectangle r;
             if (!Focus2DCut(out r)) return Fail("Không tìm thấy cửa sổ 2DCutAhead2.0");
 
-            ClickAt(r.Left + 74, r.Top + 42);
-            Thread.Sleep(150);
-            ClickAt(r.Left + 172, r.Top + 95);
-            Thread.Sleep(260);
+            ClickAt(r.Left + 81, r.Top + 54);
+            Thread.Sleep(130);
+            // Verified Transform dropdown button at (184, 123)
+            ClickAt(r.Left + 184, r.Top + 123);
+            Thread.Sleep(240);
 
             AutomationElement menuItem = FindDesktopByExactName(labelMap[op]);
             if (menuItem != null) ClickElement(menuItem);
-            else ClickAt(r.Left + 215, r.Top + yMap[op]);
+            else ClickAt(r.Left + 185, r.Top + yMap[op]);
 
             return Ok("Đã thực hiện: " + labelMap[op]);
         }
@@ -988,23 +1136,43 @@ namespace CncRemoteServer
             Rectangle r;
             if (!Focus2DCut(out r)) return Fail("Không tìm thấy cửa sổ 2DCutAhead2.0");
 
-            if (mode == "auto" || mode == "manual" || mode == "disc" || mode == "clear_angle")
+            if (mode == "auto" || mode == "auto_run" || mode == "manual" || mode == "disc" || mode == "clear_angle")
             {
-                ClickAt(r.Left + 326, r.Top + 42);
-                Thread.Sleep(150);
-                ClickAt(r.Left + 162, r.Top + 95);
-                Thread.Sleep(280);
+                // Verified from logs 25_EdgeDetect_UI: Edge Detect dropdown is right on Favorites tab at (405, 132)!
+                ClickAt(r.Left + 81, r.Top + 54);
+                Thread.Sleep(120);
+                ClickAt(r.Left + 405, r.Top + 132);
+                Thread.Sleep(240);
 
-                string targetName = mode == "auto" ? "FindEdge" :
+                string targetName = (mode == "auto" || mode == "auto_run") ? "FindEdge" :
                                     mode == "manual" ? "Manual FindEdge" :
                                     mode == "disc" ? "Disc Centering" : "Clear EdgeDetect Angle";
-                int fallbackY = mode == "auto" ? 198 :
-                                mode == "manual" ? 224 :
-                                mode == "disc" ? 250 : 442;
+                // Verified from log 25_EdgeDetect_UI: Manual=(451,214), Auto=(447,239)
+                int fallbackY = mode == "manual" ? 214 :
+                                (mode == "auto" || mode == "auto_run") ? 239 :
+                                mode == "disc" ? 265 : 442;
 
                 AutomationElement item = FindDesktopByExactName(targetName);
                 if (item != null) ClickElement(item);
-                else ClickAt(r.Left + 185, r.Top + fallbackY);
+                else ClickAt(r.Left + 445, r.Top + fallbackY);
+
+                // For 1-tap Fn+EdgeSeek ("auto_run"), automatically click Start edge detection inside the dialog!
+                if (mode == "auto_run")
+                {
+                    AutomationElement autoDlg = WaitForWindow("Edge Detection", 2000);
+                    if (autoDlg != null)
+                    {
+                        Thread.Sleep(120);
+                        AutomationElement stBtn = FindByNameContains(autoDlg, "Start edge");
+                        if (stBtn == null) stBtn = FindByNameContains(autoDlg, "Start");
+                        if (stBtn != null)
+                        {
+                            ClickElement(stBtn);
+                            return Ok("Đã kích hoạt Tìm cạnh tự động 3 điểm!");
+                        }
+                    }
+                    return Ok("Đã mở bảng Tìm cạnh tự động (hãy bấm Start Edge nếu chưa chạy)");
+                }
 
                 return Ok("Đã chọn chế độ Tìm cạnh: " + targetName);
             }
@@ -1012,16 +1180,20 @@ namespace CncRemoteServer
             AutomationElement dlg = WaitForWindow("Edge Detection", 800);
             if (dlg == null) return Fail("Cửa sổ Edge Detection chưa mở — hãy chọn chế độ Tìm cạnh trước!");
 
+            System.Windows.Rect dr = dlg.Current.BoundingRectangle;
             string btnName = null;
-            if (mode == "p1") btnName = "P1";
-            else if (mode == "p2") btnName = "P2";
-            else if (mode == "complete") btnName = "Complete";
-            else if (mode == "stop") btnName = "Stop";
-            else if (mode == "save") btnName = "Save";
-            else if (mode == "cancel") btnName = "Cancel";
+            int fbDx = -1, fbDy = -1;
+            // Fallback offsets verified from log 25_EdgeDetect_UI_20261218_204207.txt (Edge Detection Rect=651,223,618x603)
+            if (mode == "p1") { btnName = "P1"; fbDx = 64; fbDy = 130; }
+            else if (mode == "p2") { btnName = "P2"; fbDx = 211; fbDy = 146; }
+            else if (mode == "complete") { btnName = "Complete"; fbDx = 562; fbDy = 495; }
+            else if (mode == "stop") { btnName = "Stop"; }
+            else if (mode == "save") { btnName = "Save"; fbDx = 562; fbDy = 495; }
+            else if (mode == "cancel") { btnName = "Cancel"; fbDx = 594; fbDy = 16; }
             else if (mode == "start")
             {
                 AutomationElement st = FindByNameContains(dlg, "Start edge");
+                if (st == null) st = FindByNameContains(dlg, "Start");
                 if (st != null) { ClickElement(st); return Ok("Đã bấm Bắt đầu tìm cạnh!"); }
                 return Fail("Không thấy nút Start edge detection");
             }
@@ -1030,9 +1202,13 @@ namespace CncRemoteServer
             {
                 AutomationElement btn = FindByExactName(dlg, btnName);
                 if (btn == null) btn = FindByNameContains(dlg, btnName);
-                if (btn == null) return Fail("Không tìm thấy nút " + btnName);
-                ClickElement(btn);
-                return Ok("Đã bấm nút " + btnName);
+                if (btn != null) { ClickElement(btn); return Ok("Đã bấm nút " + btnName); }
+                if (fbDx > 0 && fbDy > 0)
+                {
+                    ClickAt((int)dr.Left + fbDx, (int)dr.Top + fbDy);
+                    return Ok("Đã bấm " + btnName);
+                }
+                return Fail("Không tìm thấy nút " + btnName);
             }
             return Fail("Thao tác Edge Detect không hợp lệ: " + mode);
         }
