@@ -2296,6 +2296,41 @@ namespace CncRemoteServer
             return Ok("Đã Tạo mới bản vẽ (New)");
         }
 
+        private static bool ConfirmColorCorrespondenceIfPresentUnsafe(int timeoutMs)
+        {
+            AutomationElement dlg = WaitForWindow("Color correspondence", timeoutMs);
+            if (dlg == null) return false;
+            FocusAutomationWindow(dlg);
+            Thread.Sleep(120);
+            AutomationElement btnOk = FindByExactName(dlg, "OK");
+            if (btnOk != null)
+            {
+                ClickElement(btnOk);
+                Console.WriteLine("[UI] Auto-confirmed 'Color correspondence process' -> clicked OK");
+            }
+            else
+            {
+                System.Windows.Rect dr = dlg.Current.BoundingRectangle;
+                if (dr.Width > 200 && dr.Height > 200)
+                {
+                    ClickAt((int)(dr.Left + dr.Width * 0.72), (int)(dr.Bottom - 36));
+                    Console.WriteLine("[UI] Auto-confirmed 'Color correspondence process' -> fallback OK click");
+                }
+                else
+                {
+                    PressKey(0x0D);
+                }
+            }
+            // Wait up to 1.5s for Color correspondence process to close cleanly before running Sort / ZeroRef
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 1500)
+            {
+                if (WaitForWindow("Color correspondence", 100) == null) break;
+                Thread.Sleep(80);
+            }
+            return true;
+        }
+
         private static Dictionary<string, object> DoImportDrawing(string fullPath, bool addParts)
         {
             if (string.IsNullOrEmpty(fullPath) || !File.Exists(fullPath))
@@ -2318,6 +2353,11 @@ namespace CncRemoteServer
 
             if (!FillAndConfirmFileDialog(fullPath, null, 3500))
                 return Fail("Không thấy hộp thoại Mở file bật lên (hãy kiểm tra màn hình 2DCutAhead2.0)");
+
+            // DXF / DWG imports pop up "Color correspondence process" -> auto-click OK so Sort & Zero Ref run cleanly!
+            string ext = (Path.GetExtension(fullPath) ?? "").ToLowerInvariant();
+            bool isCad = (ext == ".dxf" || ext == ".dwg");
+            ConfirmColorCorrespondenceIfPresentUnsafe(isCad ? 2600 : 450);
 
             return Ok("Đã nạp bản vẽ: " + Path.GetFileName(fullPath));
         }
@@ -3097,7 +3137,7 @@ namespace CncRemoteServer
 
             Thread.Sleep(160);
 
-            // Click the primary "Open" button (AutomationId="1" — NOT small combo dropdown buttons!) or press Enter
+            // Click the primary "Open" button (AutomationId="1") or press Enter, then VERIFY dialog actually closed!
             AutomationElement openBtn = dlg.FindFirst(TreeScope.Descendants,
                 new AndCondition(
                     new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Button),
@@ -3110,6 +3150,21 @@ namespace CncRemoteServer
             {
                 if (edit != null) { ClickElement(edit); Thread.Sleep(40); }
                 PressKey(0x0D);
+            }
+
+            // Some extended Windows Open dialogs need a second Enter if the first click only committed the Edit autocomplete
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                Thread.Sleep(320);
+                AutomationElement stillOpen = FindOpenFileDialogOnce(pid);
+                if (stillOpen == null) break;
+                FocusAutomationWindow(stillOpen);
+                if (edit != null)
+                {
+                    try { ClickElement(edit); Thread.Sleep(40); } catch { }
+                }
+                PressKey(0x0D);
+                Console.WriteLine("[FILE-DLG] Open dialog still visible -> sent confirming Enter (attempt " + (attempt + 1) + ")");
             }
             return true;
         }
