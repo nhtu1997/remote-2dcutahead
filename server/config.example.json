@@ -5,7 +5,7 @@
   "wirelessUrl": "http://127.0.0.1:7788",
   "modbusHost": "127.0.0.1",
   "modbusPort": 502,
-  "uploadDir": "E:\\ban ve",
+  "uploadDir": "F:\\File Cat",
   "processDir": "D:\\SAT OXY\\SAT OXY\\SAT OXY\\THONG SO CAT 12 KW RAYTOOL\\OXY",
   "aheadLogPath": "C:\\RaytoolSoftware\\2DCutAhead2.0\\Logs\\AheadLog.txt",
   "linuxWarningPath": "C:\\RaytoolSoftware\\2DCutAhead2.0\\System\\LinuxWarning.xml",

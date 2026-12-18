@@ -23,8 +23,13 @@
 
       <div class="form-group">
         <label>Mã PIN đăng nhập</label>
-        <input id="loginPin" type="password" inputmode="numeric" placeholder="Nhập mã PIN..." autocomplete="off" />
+        <input id="loginPin" type="password" inputmode="numeric" value="130397" placeholder="Nhập mã PIN..." autocomplete="off" />
       </div>
+
+      <label class="switch-row" style="margin-bottom:12px;">
+        <span>Tự nhớ mật khẩu &amp; Tự động đăng nhập</span>
+        <input id="chkRememberPin" type="checkbox" checked />
+      </label>
 
       <div id="loginError" class="error-text hidden"></div>
       <button id="btnLogin" class="btn btn-primary btn-lg btn-block">Đăng nhập &amp; Kết nối</button>
@@ -101,12 +106,12 @@
             <button class="pk pk-fn" id="btnFnHold">Fn<small>GIỮ PHÍM</small></button>
           </div>
 
-          <!-- Row 4-6: Physical Remote Jog + Z + Calibrate + Fast + Step -->
+          <!-- Row 4-6: Physical Remote Jog + Z + CAP Calib on RIGHT (matching physical remote!) -->
           <div class="pendant-row4 jog-section">
-            <button class="pk pk-slate" data-tap="18">🎯 Cân chỉnh<small>CAP Calib</small></button>
+            <button class="pk pk-release" id="btnReleaseAll">🔓<small>Nhả phím</small></button>
             <button class="pk pk-blue" data-hold="21">▲<small>Y+</small></button>
             <button class="pk pk-z" data-hold="22">Z↑<small>Nâng</small></button>
-            <button class="pk pk-release" id="btnReleaseAll">🔓<small>Nhả phím</small></button>
+            <button class="pk pk-slate" data-tap="18">🎯 Cân chỉnh<small>CAP Calib</small></button>
 
             <button class="pk pk-blue" data-hold="24">◀<small>X-</small></button>
             <button class="pk pk-cyan fn-required" data-tap="25" data-need-fn="1">⌖ Về gốc<small>Zero (Fn)</small></button>
@@ -120,84 +125,91 @@
           </div>
         </div>
 
-        <!-- Quick CNC Setup Strip (from real workshop cutting log) -->
+        <!-- Quick Actions Box (Per Page 2 notes: Safe Parking + Edge Detect, removed Return Origin & Motor Enable) -->
         <div class="card quick-cnc-strip">
-          <div class="card-title">Thao tác CNC trên phần mềm</div>
-          <div class="quick-cnc-grid">
-            <button class="btn btn-secondary btn-sm" data-open-modal="modalOrigin">🏠 Về gốc máy<br><small>Return Origin</small></button>
+          <div class="card-title">Thao tác nhanh</div>
+          <div class="quick-cnc-grid2">
+            <button class="btn btn-secondary btn-sm" data-open-modal="modalSafePos">🛡 Về Điểm An Toàn<br><small>Trên Phải / Trên Trái / Dưới Phải</small></button>
             <button class="btn btn-secondary btn-sm" data-open-modal="modalEdge">📐 Chế độ Tìm cạnh<br><small>Auto / Tay / Tròn</small></button>
-            <button class="btn btn-secondary btn-sm" id="btnCtrlMotorEnable">⚡ Bật Motor<br><small>Motor Enable</small></button>
           </div>
         </div>
       </section>
 
-      <!-- TAB 2: LIVE SCREEN 60FPS MJPEG + 1-TAP CAD WORKFLOW -->
+      <!-- TAB 2: LIVE SCREEN 60FPS MJPEG + COMPACT TOOLBAR + ORDERED CAD WORKFLOW -->
       <section id="tab-screen" class="tab-page">
+        <!-- Compact Single-Row Toolbar (Per Page 3: Keep "Bật màn hình" & "2DCut", collapse rest!) -->
         <div class="card screen-toolbar">
-          <div class="toolbar-row">
+          <div class="toolbar-row toolbar-compact">
             <button id="btnScreenToggle" class="btn btn-primary btn-sm">▶ Bật màn hình</button>
-            <select id="selScreenQuality" class="select-sm">
-              <option value="35|0.6">4G Nhẹ</option>
-              <option value="55|0.85" selected>4G Mượt</option>
-              <option value="75|1.0">Wi-Fi Nét</option>
-            </select>
-            <select id="selScreenFps" class="select-sm">
-              <option value="15">15 FPS</option>
-              <option value="30" selected>30 FPS</option>
-              <option value="60">60 FPS</option>
-            </select>
             <button id="btnFocus2D" class="btn btn-secondary btn-sm">📌 2DCut</button>
-            <button id="btnScreenFullscreen" class="btn btn-secondary btn-sm">⛶ Phóng to</button>
+            <button id="btnScreenFullscreen" class="btn btn-secondary btn-sm">⛶</button>
+            <button id="btnToggleScreenOpts" class="btn btn-secondary btn-sm" style="margin-left:auto;">⚙ Tùy chọn ▾</button>
           </div>
 
-          <div class="toolbar-row">
-            <span class="mini-lbl">Chạm:</span>
-            <button class="mode-chip active" data-mousemode="view">👁 Xem</button>
-            <button class="mode-chip" data-mousemode="click">👆 Click</button>
-            <button class="mode-chip" data-mousemode="dblclick">👆👆 Đúp</button>
-            <button class="mode-chip" data-mousemode="rightclick">🖱 Phải</button>
-            <button class="mode-chip" data-mousemode="drag">✋ Kéo</button>
+          <div id="screenOptsDrawer" class="opts-drawer hidden">
+            <div class="toolbar-row">
+              <span class="mini-lbl">Chất lượng:</span>
+              <select id="selScreenQuality" class="select-sm">
+                <option value="35|0.6">4G Nhẹ</option>
+                <option value="55|0.85" selected>4G Mượt</option>
+                <option value="75|1.0">Wi-Fi Nét</option>
+              </select>
+              <select id="selScreenFps" class="select-sm">
+                <option value="15">15 FPS</option>
+                <option value="30" selected>30 FPS</option>
+                <option value="60">60 FPS</option>
+              </select>
+            </div>
+            <div class="toolbar-row">
+              <span class="mini-lbl">Chạm:</span>
+              <button class="mode-chip active" data-mousemode="view">👁 Xem</button>
+              <button class="mode-chip" data-mousemode="click">👆 Click</button>
+              <button class="mode-chip" data-mousemode="dblclick">👆👆 Đúp</button>
+              <button class="mode-chip" data-mousemode="rightclick">🖱 Phải</button>
+              <button class="mode-chip" data-mousemode="drag">✋ Kéo</button>
+            </div>
           </div>
         </div>
 
         <div id="adminWarning" class="warn-box hidden">
-          ⚠️ Server chưa chạy quyền Administrator — hãy đóng và chạy lại <code>Start_Server.bat</code> để click chuột &amp; tự động hóa CAD.
+          ⚠️ Server chưa chạy quyền Administrator — hãy đóng và chạy lại <code>Start_Server.bat</code> để điều khiển nút &amp; CAD.
         </div>
 
         <div class="screen-stage" id="screenStage">
           <canvas id="screenCanvas"></canvas>
           <div id="screenFpsBadge" class="fps-badge hidden">-- FPS</div>
           <div id="screenPlaceholder" class="screen-placeholder">
-            Bấm <strong>"▶ Bật màn hình"</strong> để xem trực tiếp cửa sổ <strong>2DCutAhead2.0</strong> (tối đa 60 FPS)
+            Bấm <strong>"▶ Bật màn hình"</strong> để xem trực tiếp cửa sổ <strong>2DCutAhead2.0</strong>
           </div>
           <div id="touchRipple" class="touch-ripple hidden"></div>
           <button id="btnExitFullscreen" class="btn-exit-fs hidden">✕ Thoát phóng to</button>
         </div>
 
-        <!-- 1-TAP CAD WORKFLOW PANEL -->
+        <!-- 1-TAP CAD WORKFLOW (EXACT ORDER PER PAGE 3 MOCKUP!) -->
         <div class="card">
           <div class="card-title">Quy trình cắt chuẩn (1 chạm tự động trên 2DCutAhead)</div>
           <div class="workflow-grid">
-            <button class="wf-btn" id="btnWfNew">🆕 Tạo mới<small>New</small></button>
-            <button class="wf-btn" data-open-modal="modalZeroRef">🎯 Gốc Zero Ref<small>9 vị trí gốc</small></button>
-            <button class="wf-btn" data-open-modal="modalScale">📏 Scale kích thước<small>Rộng × Cao + Khóa</small></button>
-            <button class="wf-btn" data-open-modal="modalTransform">🔄 Xoay / Lật<small>45° / 90° / 180°</small></button>
-            <button class="wf-btn" data-open-modal="modalEdge">📐 Edge Detect<small>Auto / P1-P2 / Tròn</small></button>
-            <button class="wf-btn" data-open-modal="modalOrigin">🏠 Return Origin<small>Về gốc X/Y/Z/F</small></button>
             <button class="wf-btn" id="btnWfLayer">🔥 Mở Layer<small>Thông số cắt</small></button>
+            <button class="wf-btn" data-open-modal="modalScale">📏 Scale kích thước<small>Rộng × Cao + Khóa</small></button>
             <button class="wf-btn" id="btnWfGoFiles">📂 Chọn Bản vẽ/Thép<small>Nạp 1 chạm</small></button>
+            <button class="wf-btn" data-open-modal="modalTransform">🔄 Xoay / Lật<small>45° / 90° / 180°</small></button>
+            <button class="wf-btn" data-open-modal="modalCreateShape">⬜⭕ Tạo hình<small>Vuông / Tròn</small></button>
+            <button class="wf-btn" data-open-modal="modalEdge">📐 Edge Detect<small>Auto / P1-P2 / Tròn</small></button>
           </div>
+          <button class="wf-btn wf-btn-wide" data-open-modal="modalZeroRef">🎯 Gốc Zero Ref <small>(9 vị trí gốc tương đối)</small></button>
         </div>
 
+        <!-- SHORTCUTS & ZOOM (EXACT 9-BUTTON ORDER PER PAGE 3!) -->
         <div class="card">
           <div class="card-title">Phím tắt &amp; Cuộn nhanh</div>
-          <div class="hotkey-row">
-            <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+O">📂 Ctrl+O</button>
-            <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+A">☑ Chọn hết</button>
-            <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+Z">↩ Hoàn tác</button>
+          <div class="hotkey-grid9">
+            <button class="btn btn-secondary btn-sm" id="btnWfNew">🆕 Tạo Mới</button>
+            <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+O">📂 Ctrl + O</button>
+            <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+A">☑ Chọn Hết</button>
+            <button class="btn btn-secondary btn-sm" data-hotkey="DELETE">🗑 Xoá</button>
+            <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+Q">⚡ Ctrl + Q</button>
+            <button class="btn btn-secondary btn-sm" data-hotkey="CTRL+Z">↩ Hoàn Tác</button>
             <button class="btn btn-secondary btn-sm" data-hotkey="ENTER">↵ Enter</button>
-            <button class="btn btn-secondary btn-sm" data-hotkey="ESC">Esc</button>
-            <button class="btn btn-secondary btn-sm" data-hotkey="DELETE">🗑 Xóa</button>
             <button class="btn btn-secondary btn-sm" id="btnWheelUp">🔍 Zoom +</button>
             <button class="btn btn-secondary btn-sm" id="btnWheelDown">🔍 Zoom -</button>
           </div>
@@ -208,22 +220,22 @@
         </div>
       </section>
 
-      <!-- TAB 3: FILES (E:\ban ve) + STEEL THICKNESS (D:\SAT OXY\...\OXY) -->
+      <!-- TAB 3: FILES (F:\File Cat) + STEEL THICKNESS (D:\SAT OXY\...\OXY) -->
       <section id="tab-files" class="tab-page">
         <div class="subtab-bar">
-          <button class="subtab-btn active" data-subtab="drawings">📐 Bản vẽ (E:\ban ve)</button>
+          <button class="subtab-btn active" data-subtab="drawings">📐 Bản vẽ (F:\File Cat)</button>
           <button class="subtab-btn" data-subtab="steel">🔥 Độ dày thép (OXY)</button>
         </div>
 
-        <!-- SUBTAB A: DRAWINGS -->
+        <!-- SUBTAB A: DRAWINGS (F:\File Cat, filter .txt/.dxf/.dwg, default .txt, newest created first) -->
         <div id="subtab-drawings" class="card">
           <div class="card-header-row">
-            <span class="card-title">Thư mục: <code id="lblFileRoot">E:\ban ve</code></span>
+            <span class="card-title">Thư mục: <code id="lblFileRoot">F:\File Cat</code></span>
             <button id="btnRefreshFiles" class="btn btn-secondary btn-sm">↻ Tải lại</button>
           </div>
 
           <div class="upload-box">
-            <input id="fileInput" type="file" multiple accept=".dxf,.nc,.nsp,.txt,.lxd,.plt,.ngc,.dwg,*/*" class="hidden" />
+            <input id="fileInput" type="file" multiple accept=".txt,.dxf,.dwg,*/*" class="hidden" />
             <button id="btnPickUpload" class="btn btn-primary btn-block">⬆ Chọn &amp; Tải bản vẽ từ điện thoại lên CNC</button>
             <div id="uploadStatus" class="upload-status hidden"></div>
           </div>
@@ -231,7 +243,13 @@
           <div class="file-controls">
             <div id="fileBreadcrumb" class="breadcrumb"></div>
             <div class="file-search-row">
-              <input id="inpFileSearch" type="text" placeholder="Tìm nhanh tên bản vẽ..." />
+              <select id="selFileExt" class="select-sm" style="flex-shrink:0;">
+                <option value=".txt" selected>📄 .txt</option>
+                <option value=".dxf">📐 .dxf</option>
+                <option value=".dwg">📐 .dwg</option>
+                <option value="all">Tất cả (.txt/.dxf/.dwg)</option>
+              </select>
+              <input id="inpFileSearch" type="text" placeholder="Tìm nhanh tên file..." />
               <button id="btnNewFolder" class="btn btn-secondary btn-sm">+ Thư mục</button>
             </div>
           </div>
@@ -303,7 +321,7 @@
           </label>
           <div class="form-group">
             <label>Thư mục lưu bản vẽ trên PC</label>
-            <input id="cfgUploadDir" type="text" placeholder="E:\ban ve" />
+            <input id="cfgUploadDir" type="text" placeholder="F:\File Cat" />
           </div>
           <div class="form-group">
             <label>Thư mục thông số cắt (độ dày thép .H6PTools)</label>
@@ -339,7 +357,7 @@
         <div class="card">
           <div class="card-title">Cập nhật App Android từ GitHub</div>
           <div class="info-note">
-            Phiên bản hiện tại: <strong id="lblAppVersion">v1.2.0</strong>
+            Phiên bản hiện tại: <strong id="lblAppVersion">v1.3.0</strong>
             <span id="lblPlatformTag" class="badge">Web</span>
           </div>
           <div class="form-group">
@@ -365,6 +383,37 @@
   </div>
 
   <!-- ========== WORKFLOW MODALS ========== -->
+
+  <!-- MODAL: VỀ ĐIỂM AN TOÀN (3 CORNERS - PENDING ACTIVATION) -->
+  <div id="modalSafePos" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3>🛡 Về Điểm An Toàn</h3>
+      <p>Chọn vị trí góc an toàn muốn đưa đầu cắt về (tạm thời thêm sẵn nút, sẽ kích hoạt tọa độ ở bước kế tiếp):</p>
+      <div class="safe-grid">
+        <button class="btn btn-secondary btn-block" data-safepos="Góc Trên Bên Phải">↗ Góc Trên Bên Phải <small style="opacity:0.7">(Chờ cài đặt)</small></button>
+        <button class="btn btn-secondary btn-block" data-safepos="Góc Trên Bên Trái">↖ Góc Trên Bên Trái <small style="opacity:0.7">(Chờ cài đặt)</small></button>
+        <button class="btn btn-secondary btn-block" data-safepos="Góc Dưới Bên Phải">↘ Góc Dưới Bên Phải <small style="opacity:0.7">(Chờ cài đặt)</small></button>
+      </div>
+      <div class="modal-actions" style="margin-top:12px;">
+        <button class="btn btn-danger btn-sm" data-close-modal="modalSafePos">Đóng</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- MODAL: TẠO HÌNH (VUÔNG / TRÒN - PENDING ACTIVATION) -->
+  <div id="modalCreateShape" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <h3>⬜⭕ Tạo hình nhanh</h3>
+      <p>Chọn loại hình muốn tạo trên 2DCutAhead2.0 (tạm thời thêm sẵn nút, sẽ nối lệnh chi tiết ở bước sau):</p>
+      <div class="edge-grid">
+        <button class="btn btn-secondary btn-sm" data-shape="Hình Vuông / Chữ nhật">⬜ Hình Vuông<br><small style="opacity:0.7">(Chờ kích hoạt)</small></button>
+        <button class="btn btn-secondary btn-sm" data-shape="Hình Tròn">⭕ Hình Tròn<br><small style="opacity:0.7">(Chờ kích hoạt)</small></button>
+      </div>
+      <div class="modal-actions" style="margin-top:12px;">
+        <button class="btn btn-danger btn-sm" data-close-modal="modalCreateShape">Đóng</button>
+      </div>
+    </div>
+  </div>
 
   <!-- MODAL: ZERO REFERENCE (9 POINTS) -->
   <div id="modalZeroRef" class="modal-backdrop hidden">
@@ -474,23 +523,6 @@
       <div class="modal-actions" style="margin-top:12px;">
         <button class="btn btn-secondary btn-sm" data-edge="cancel">Đóng hộp thoại PC</button>
         <button class="btn btn-danger btn-sm" data-close-modal="modalEdge">Đóng</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- MODAL: RETURN ORIGIN (HOME SETTING) -->
-  <div id="modalOrigin" class="modal-backdrop hidden">
-    <div class="modal-box">
-      <h3>🏠 Return Origin — Về gốc máy (X/Y/Z/F)</h3>
-      <p>Mở bảng Home setting trên 2DCutAhead2.0 hoặc cho máy chạy về gốc tự động:</p>
-      <div class="edge-grid">
-        <button class="btn btn-secondary btn-sm" data-origin="open">📂 Mở bảng Home</button>
-        <button class="btn btn-primary btn-sm" id="btnOriginStartAll">▶ Bắt đầu về gốc</button>
-        <button class="btn btn-danger btn-sm" data-origin="stop">⏹ Dừng về gốc</button>
-        <button class="btn btn-secondary btn-sm" data-origin="exit">✕ Đóng bảng Home</button>
-      </div>
-      <div class="modal-actions" style="margin-top:12px;">
-        <button class="btn btn-danger btn-sm" data-close-modal="modalOrigin">Đóng</button>
       </div>
     </div>
   </div>

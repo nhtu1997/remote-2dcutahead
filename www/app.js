@@ -1,7 +1,8 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "1.2.0";
+  const APP_VERSION = "1.3.0";
+  const DEFAULT_PIN = "130397";
   const isAndroid = typeof window.AndroidBridge !== "undefined";
 
   const state = {
@@ -9,11 +10,15 @@
     lanUrl: localStorage.getItem("cnc_lan_url") || "http://192.168.1.10:8899",
     tailscaleUrl: localStorage.getItem("cnc_tailscale_url") || "http://100.121.86.11:8899",
     token: localStorage.getItem("cnc_token") || "",
+    savedPin: localStorage.getItem("cnc_saved_pin") || DEFAULT_PIN,
+    rememberPin: localStorage.getItem("cnc_remember_pin") !== "false",
+    manualLogout: localStorage.getItem("cnc_manual_logout") === "true",
     confirmStart: localStorage.getItem("cnc_confirm_start") !== "false",
     lastAlertId: Number(localStorage.getItem("cnc_last_alert_id") || "0"),
     unreadAlerts: 0,
     activeTab: "control",
     currentSubdir: "",
+    fileExtFilter: localStorage.getItem("cnc_file_ext") || ".txt",
     filesCache: [],
     steelCache: [],
     screenStreaming: false,
@@ -68,12 +73,42 @@
     });
   }
 
-  async function apiFetch(path, opts) {
+  let _reloginPromise = null;
+  async function tryAutoRelogin() {
+    if (!state.rememberPin || !state.savedPin || !state.serverUrl) return false;
+    if (_reloginPromise) return _reloginPromise;
+    _reloginPromise = (async () => {
+      try {
+        const res = await fetch(state.serverUrl.replace(/\/+$/, "") + "/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pin: state.savedPin })
+        });
+        const data = await res.json();
+        if (res.ok && data.ok && data.token) {
+          state.token = data.token;
+          localStorage.setItem("cnc_token", state.token);
+          if (data.serverInfo) renderServerIpInfo(data.serverInfo);
+          syncNativeMonitor();
+          return true;
+        }
+      } catch (_) {}
+      return false;
+    })();
+    const ok = await _reloginPromise;
+    _reloginPromise = null;
+    return ok;
+  }
+
+  async function apiFetch(path, opts, isRetry) {
     const o = Object.assign({ method: "GET", headers: {} }, opts || {});
     if (state.token) o.headers["X-Auth-Token"] = state.token;
     const url = state.serverUrl.replace(/\/+$/, "") + path;
     const res = await fetch(url, o);
     if (res.status === 401) {
+      if (!isRetry && await tryAutoRelogin()) {
+        return apiFetch(path, opts, true);
+      }
       logout(true);
       throw new Error("Phiên đăng nhập hết hạn");
     }
@@ -132,8 +167,18 @@
 
       state.serverUrl = rawUrl;
       state.token = data.token;
+      state.rememberPin = $("chkRememberPin") ? $("chkRememberPin").checked : true;
+      state.manualLogout = false;
       localStorage.setItem("cnc_server_url", state.serverUrl);
       localStorage.setItem("cnc_token", state.token);
+      localStorage.setItem("cnc_remember_pin", String(state.rememberPin));
+      localStorage.setItem("cnc_manual_logout", "false");
+      if (state.rememberPin) {
+        state.savedPin = pin;
+        localStorage.setItem("cnc_saved_pin", pin);
+      } else {
+        localStorage.removeItem("cnc_saved_pin");
+      }
 
       if (data.serverInfo) renderServerIpInfo(data.serverInfo);
 
@@ -153,9 +198,15 @@
     stopScreenStream();
     state.token = "";
     localStorage.removeItem("cnc_token");
+    if (!silent) {
+      state.manualLogout = true;
+      localStorage.setItem("cnc_manual_logout", "true");
+    }
     $("mainApp").classList.add("hidden");
     $("loginScreen").classList.remove("hidden");
     $("loginServerUrl").value = state.serverUrl;
+    $("loginPin").value = state.rememberPin ? (state.savedPin || DEFAULT_PIN) : "";
+    if ($("chkRememberPin")) $("chkRememberPin").checked = state.rememberPin;
     renderQuickServerButtons();
     if (isAndroid && window.AndroidBridge.stopMonitor) {
       try { window.AndroidBridge.stopMonitor(); } catch (_) {}
@@ -361,7 +412,7 @@
     haptic(30);
     try {
       const res = await apiJson("/api/key/tap", { keyIndex: idx, durationMs: 150 });
-      if (!res.ok) showToast("Không gửi được lệnh tới 2DCutAhead (cổng 7788)");
+      if (!res.ok) showToast("❌ " + (res.error || "Không bấm được nút trên 2DCutAhead"));
     } catch (e) {
       showToast("Lỗi gửi lệnh: " + e.message);
     }
@@ -373,8 +424,10 @@
     try {
       const res = await apiJson("/api/key/toggle", { keyIndex: idx, pressed: next });
       if (res.ok) {
-        state.toggleStates[idx] = next;
+        state.toggleStates[idx] = res.pressed !== undefined ? !!res.pressed : next;
         updateToggleUI();
+      } else {
+        showToast("❌ " + (res.error || "Không đổi được trạng thái"));
       }
     } catch (e) {
       showToast("Lỗi chuyển chế độ: " + e.message);
@@ -388,7 +441,12 @@
     if (el) el.classList.add("holding");
     haptic(25);
     try {
-      await apiJson("/api/key/hold", { keyIndex: idx, pressed: true });
+      const res = await apiJson("/api/key/hold", { keyIndex: idx, pressed: true });
+      if (!res.ok) {
+        showToast("❌ " + (res.error || "Không giữ được nút Jog"));
+        stopHold();
+        return;
+      }
       state.holdPingTimer = setInterval(() => {
         if (state.holdingKey !== null) apiJson("/api/key/ping", {}).catch(() => {});
       }, 250);
@@ -655,14 +713,17 @@
     } catch (_) {}
   }
 
-  // ==================== FILE MANAGER (E:\ban ve) & STEEL THICKNESS ====================
+  // ==================== FILE MANAGER (F:\File Cat) & STEEL THICKNESS ====================
   async function loadFiles(subdir) {
     if (subdir !== undefined) state.currentSubdir = subdir;
+    const ext = ($("selFileExt") ? $("selFileExt").value : state.fileExtFilter) || ".txt";
+    state.fileExtFilter = ext;
+    localStorage.setItem("cnc_file_ext", ext);
     try {
       const q = encodeURIComponent(state.currentSubdir || "");
-      const data = await apiJson("/api/files?subdir=" + q);
+      const data = await apiJson("/api/files?subdir=" + q + "&ext=" + encodeURIComponent(ext));
       if (!data.ok) { showToast(data.error || "Không đọc được thư mục"); return; }
-      $("lblFileRoot").textContent = data.rootDir || "E:\\ban ve";
+      $("lblFileRoot").textContent = data.rootDir || "F:\\File Cat";
       state.filesCache = data.items || [];
       renderBreadcrumb();
       renderFileList();
@@ -713,7 +774,7 @@
       info.className = "file-info";
       info.innerHTML =
         '<div class="file-name">' + (it.isDir ? "📁 " : "📐 ") + escapeHtml(it.name) + '</div>' +
-        '<div class="file-meta">' + (it.isDir ? "Thư mục" : formatBytes(it.size)) + " • " + escapeHtml(it.modified) + '</div>';
+        '<div class="file-meta">' + (it.isDir ? "Thư mục" : formatBytes(it.size)) + " • Tạo: " + escapeHtml(it.created || it.modified) + '</div>';
 
       if (it.isDir) info.onclick = () => loadFiles(it.relPath);
 
@@ -873,7 +934,7 @@
       const [sRes, iRes] = await Promise.all([apiJson("/api/settings"), apiJson("/api/server-info")]);
       if (sRes.ok && sRes.settings) {
         const s = sRes.settings;
-        $("cfgUploadDir").value = s.uploadDir || "E:\\ban ve";
+        $("cfgUploadDir").value = s.uploadDir || "F:\\File Cat";
         $("cfgProcessDir").value = s.processDir || "D:\\SAT OXY\\SAT OXY\\SAT OXY\\THONG SO CAT 12 KW RAYTOOL\\OXY";
         $("cfgTgEnabled").checked = !!s.telegramEnabled;
         $("cfgTgToken").value = s.telegramBotToken || "";
@@ -1161,8 +1222,17 @@
       showToast("Đã gửi nội dung");
     };
 
+    // Screen compact options drawer toggle
+    $("btnToggleScreenOpts").onclick = () => {
+      const d = $("screenOptsDrawer");
+      const open = d.classList.toggle("hidden");
+      $("btnToggleScreenOpts").textContent = open ? "⚙ Tùy chọn ▾" : "⚙ Tùy chọn ▴";
+    };
+
     // Files & Steel
     $("btnRefreshFiles").onclick = () => loadFiles();
+    $("selFileExt").value = state.fileExtFilter;
+    $("selFileExt").addEventListener("change", () => loadFiles());
     $("btnRefreshSteel").onclick = () => loadSteelFiles();
     $("btnPickUpload").onclick = () => $("fileInput").click();
     $("fileInput").addEventListener("change", (e) => uploadSelectedFiles(e.target.files));
@@ -1191,18 +1261,31 @@
     document.querySelectorAll("[data-close-modal]").forEach((btn) => {
       btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
     });
-    ["modalZeroRef", "modalScale", "modalTransform", "modalEdge", "modalOrigin"].forEach((mid) => {
+    ["modalSafePos", "modalCreateShape", "modalZeroRef", "modalScale", "modalTransform", "modalEdge"].forEach((mid) => {
       const m = $(mid);
       if (m) m.addEventListener("click", (e) => { if (e.target === m) closeModal(mid); });
     });
 
     $("btnWfNew").onclick = () => runWorkflow("new");
     $("btnWfLayer").onclick = () => runWorkflow("open-layer");
-    $("btnCtrlMotorEnable").onclick = () => runWorkflow("motor-enable");
     $("btnWfGoFiles").onclick = () => {
       const fTab = document.querySelector('.nav-btn[data-tab="files"]');
       if (fTab) fTab.click();
     };
+
+    // Placeholder buttons (Về Điểm An Toàn & Tạo hình) — added ready for next phase activation
+    document.querySelectorAll("[data-safepos]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        haptic(20);
+        showToast("🛡 " + btn.dataset.safepos + ": Nút đã sẵn sàng — sẽ cấu hình tọa độ ở bước tiếp theo!");
+      });
+    });
+    document.querySelectorAll("[data-shape]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        haptic(20);
+        showToast("⬜⭕ " + btn.dataset.shape + ": Nút đã sẵn sàng — sẽ nối lệnh tạo hình ở bước tiếp theo!");
+      });
+    });
 
     // Zero Ref 9 points
     document.querySelectorAll("[data-zeroref]").forEach((btn) => {
@@ -1245,19 +1328,6 @@
       });
     });
 
-    // Return Origin
-    document.querySelectorAll("[data-origin]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        await runWorkflow("return-origin", { mode: btn.dataset.origin });
-      });
-    });
-    $("btnOriginStartAll").onclick = async () => {
-      const ok = await showConfirm("Xác nhận Về gốc máy (Return Origin)", "Các trục X/Y/Z/F sẽ tự động di chuyển về gốc máy. Bạn chắc chắn không có vật cản?");
-      if (!ok) return;
-      closeModal("modalOrigin");
-      await runWorkflow("return-origin", { mode: "start_all" });
-    };
-
     // Settings
     $("cfgConfirmStart").addEventListener("change", () => {
       state.confirmStart = $("cfgConfirmStart").checked;
@@ -1282,14 +1352,24 @@
 
   initEvents();
   $("loginServerUrl").value = state.serverUrl;
+  $("loginPin").value = state.rememberPin ? (state.savedPin || DEFAULT_PIN) : "";
+  if ($("chkRememberPin")) $("chkRememberPin").checked = state.rememberPin;
   renderQuickServerButtons();
 
-  if (state.token && state.serverUrl) {
-    apiJson("/api/status").then(() => {
-      syncNativeMonitor();
-      enterMainApp();
-    }).catch(() => {
-      logout(true);
-    });
-  }
+  // Auto-login seamlessly if token saved OR remembered PIN (unless user explicitly logged out)
+  (async function autoBoot() {
+    if (state.manualLogout || !state.serverUrl) return;
+    if (state.token) {
+      try {
+        await apiJson("/api/status");
+        syncNativeMonitor();
+        enterMainApp();
+        return;
+      } catch (_) {}
+    }
+    if (state.rememberPin && state.savedPin) {
+      const ok = await tryAutoRelogin();
+      if (ok) enterMainApp();
+    }
+  })();
 })();

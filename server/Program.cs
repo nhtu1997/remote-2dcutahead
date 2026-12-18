@@ -27,7 +27,7 @@ namespace CncRemoteServer
         public string wirelessUrl = "http://127.0.0.1:7788";
         public string modbusHost = "127.0.0.1";
         public int modbusPort = 502;
-        public string uploadDir = @"E:\ban ve";
+        public string uploadDir = @"F:\File Cat";
         public string processDir = @"D:\SAT OXY\SAT OXY\SAT OXY\THONG SO CAT 12 KW RAYTOOL\OXY";
         public string aheadLogPath = @"C:\RaytoolSoftware\2DCutAhead2.0\Logs\AheadLog.txt";
         public string linuxWarningPath = @"C:\RaytoolSoftware\2DCutAhead2.0\System\LinuxWarning.xml";
@@ -127,7 +127,7 @@ namespace CncRemoteServer
 
     class Program
     {
-        public const string SERVER_VERSION = "1.2.0";
+        public const string SERVER_VERSION = "1.3.0";
 
         static string BaseDir;
         static string WwwDir;
@@ -797,6 +797,7 @@ namespace CncRemoteServer
             while (true)
             {
                 Thread.Sleep(100);
+                UiBot.CheckHoldWatchdog();
                 bool anyHoldActive = false;
                 lock (KeyLock)
                 {
@@ -1168,7 +1169,8 @@ namespace CncRemoteServer
                     string pin = GetStr(body, "pin", "");
                     if (pin == Config.pin)
                     {
-                        string token = Guid.NewGuid().ToString("N");
+                        // Deterministic persistent token derived from PIN so restarting PC Server never logs the phone out!
+                        string token = GetPersistentPinToken();
                         lock (TokenLock) { ValidTokens.Add(token); }
                         Dictionary<string, object> resp = new Dictionary<string, object>();
                         resp["ok"] = true;
@@ -1250,23 +1252,13 @@ namespace CncRemoteServer
                     return;
                 }
 
-                // ---- WirelessApp Key Control ----
+                // ---- Direct WPF OperationPanel Key Control (Real clicks on 2DCutAhead2.0!) ----
                 if (path == "/api/key/tap" && req.HttpMethod == "POST")
                 {
                     Dictionary<string, object> body = ReadJsonBody(req);
                     int idx = GetInt(body, "keyIndex", -1);
-                    int dur = GetInt(body, "durationMs", 150);
                     if (idx < 0 || idx > 31) { res.StatusCode = 400; WriteJson(res, Err("Invalid keyIndex")); return; }
-                    if (dur < 50) dur = 50;
-                    if (dur > 600) dur = 600;
-
-                    lock (KeyLock) { KeyState[idx] = true; }
-                    bool sent = SendCurrentKeysToWireless();
-                    Thread.Sleep(dur);
-                    lock (KeyLock) { KeyState[idx] = false; }
-                    SendCurrentKeysToWireless();
-
-                    WriteJson(res, new Dictionary<string, object> { { "ok", sent }, { "keyIndex", idx } });
+                    WriteJson(res, UiBot.TapControlKey(idx));
                     return;
                 }
 
@@ -1276,15 +1268,7 @@ namespace CncRemoteServer
                     int idx = GetInt(body, "keyIndex", -1);
                     bool pressed = GetBool(body, "pressed", false);
                     if (idx < 0 || idx > 31) { res.StatusCode = 400; WriteJson(res, Err("Invalid keyIndex")); return; }
-                    lock (KeyLock)
-                    {
-                        // Mutually exclusive LowSpeed (23) / HighSpeed (27)
-                        if (pressed && idx == 23) KeyState[27] = false;
-                        if (pressed && idx == 27) KeyState[23] = false;
-                        KeyState[idx] = pressed;
-                    }
-                    bool sent = SendCurrentKeysToWireless();
-                    WriteJson(res, new Dictionary<string, object> { { "ok", sent }, { "keysState", BuildKeyStateString() } });
+                    WriteJson(res, UiBot.ToggleControlKey(idx, pressed));
                     return;
                 }
 
@@ -1294,23 +1278,7 @@ namespace CncRemoteServer
                     int idx = GetInt(body, "keyIndex", -1);
                     bool pressed = GetBool(body, "pressed", false);
                     if (idx < 0 || idx > 31) { res.StatusCode = 400; WriteJson(res, Err("Invalid keyIndex")); return; }
-
-                    lock (KeyLock)
-                    {
-                        if (pressed)
-                        {
-                            // Clear opposite/other hold keys for safety
-                            foreach (int h in HoldKeyIndices) KeyState[h] = false;
-                            KeyState[idx] = true;
-                            _lastHoldPingUtc = DateTime.UtcNow;
-                        }
-                        else
-                        {
-                            KeyState[idx] = false;
-                        }
-                    }
-                    bool sent = SendCurrentKeysToWireless();
-                    WriteJson(res, new Dictionary<string, object> { { "ok", sent }, { "keysState", BuildKeyStateString() } });
+                    WriteJson(res, UiBot.HoldControlKey(idx, pressed));
                     return;
                 }
 
@@ -1323,13 +1291,13 @@ namespace CncRemoteServer
                         KeyState[19] = pressed;
                         if (pressed) _lastFnPressUtc = DateTime.UtcNow;
                     }
-                    bool sent = SendCurrentKeysToWireless();
-                    WriteJson(res, new Dictionary<string, object> { { "ok", sent }, { "fnPressed", pressed }, { "keysState", BuildKeyStateString() } });
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "fnPressed", pressed } });
                     return;
                 }
 
                 if (path == "/api/key/ping" && req.HttpMethod == "POST")
                 {
+                    UiBot.PingHold();
                     lock (KeyLock) { _lastHoldPingUtc = DateTime.UtcNow; }
                     WriteJson(res, new Dictionary<string, object> { { "ok", true } });
                     return;
@@ -1337,8 +1305,15 @@ namespace CncRemoteServer
 
                 if (path == "/api/key/release-all" && req.HttpMethod == "POST")
                 {
+                    UiBot.ReleaseMouseHold("User release-all");
                     ReleaseAllKeys("User release-all");
                     WriteJson(res, new Dictionary<string, object> { { "ok", true } });
+                    return;
+                }
+
+                if (path == "/api/debug/wpf-controls")
+                {
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "controls", UiBot.DebugListWpfControls() } });
                     return;
                 }
 
@@ -1414,10 +1389,11 @@ namespace CncRemoteServer
                     return;
                 }
 
-                // ---- File Manager (E:\ban ve) ----
+                // ---- File Manager (F:\File Cat) ----
                 if (path == "/api/files" && req.HttpMethod == "GET")
                 {
                     string subdir = req.QueryString["subdir"] ?? "";
+                    string extFilter = (req.QueryString["ext"] ?? ".txt").Trim().ToLowerInvariant();
                     string targetDir = ResolveSafePath(subdir);
                     if (targetDir == null || !Directory.Exists(targetDir))
                     {
@@ -1425,6 +1401,7 @@ namespace CncRemoteServer
                         WriteJson(res, Err("Không tìm thấy thư mục"));
                         return;
                     }
+                    HashSet<string> allowedExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { ".txt", ".dxf", ".dwg" };
                     List<object> items = new List<object>();
                     foreach (DirectoryInfo d in new DirectoryInfo(targetDir).GetDirectories().OrderBy(x => x.Name))
                     {
@@ -1433,17 +1410,25 @@ namespace CncRemoteServer
                             { "name", d.Name },
                             { "isDir", true },
                             { "size", 0 },
+                            { "ext", "" },
+                            { "created", d.CreationTime.ToString("yyyy-MM-dd HH:mm") },
                             { "modified", d.LastWriteTime.ToString("yyyy-MM-dd HH:mm") },
                             { "relPath", string.IsNullOrEmpty(subdir) ? d.Name : (subdir.TrimEnd('\\', '/') + "/" + d.Name) }
                         });
                     }
-                    foreach (FileInfo f in new DirectoryInfo(targetDir).GetFiles().OrderByDescending(x => x.LastWriteTime))
+                    foreach (FileInfo f in new DirectoryInfo(targetDir).GetFiles().OrderByDescending(x => x.CreationTime))
                     {
+                        string ext = (f.Extension ?? "").ToLowerInvariant();
+                        if (!allowedExts.Contains(ext)) continue;
+                        if (extFilter != "all" && extFilter != "" && ext != extFilter) continue;
+
                         items.Add(new Dictionary<string, object>
                         {
                             { "name", f.Name },
                             { "isDir", false },
                             { "size", f.Length },
+                            { "ext", ext },
+                            { "created", f.CreationTime.ToString("yyyy-MM-dd HH:mm") },
                             { "modified", f.LastWriteTime.ToString("yyyy-MM-dd HH:mm") },
                             { "relPath", string.IsNullOrEmpty(subdir) ? f.Name : (subdir.TrimEnd('\\', '/') + "/" + f.Name) }
                         });
@@ -1453,6 +1438,7 @@ namespace CncRemoteServer
                         { "ok", true },
                         { "rootDir", Config.uploadDir },
                         { "subdir", subdir },
+                        { "ext", extFilter },
                         { "items", items }
                     });
                     return;
@@ -1720,12 +1706,23 @@ namespace CncRemoteServer
             return list;
         }
 
+        static string GetPersistentPinToken()
+        {
+            using (System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes("2DCutAheadRemote::" + (Config.pin ?? "")));
+                StringBuilder sb = new StringBuilder();
+                for (int i = 0; i < 16; i++) sb.Append(hash[i].ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
         static bool IsAuthorized(HttpListenerRequest req)
         {
             string tok = req.Headers["X-Auth-Token"];
             if (string.IsNullOrEmpty(tok)) tok = req.QueryString["token"];
             if (string.IsNullOrEmpty(tok)) return false;
-            // Allow PIN directly as fallback for simple scripts if prefixed or exact token match
+            if (tok == GetPersistentPinToken()) return true;
             lock (TokenLock) { return ValidTokens.Contains(tok); }
         }
 
