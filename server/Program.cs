@@ -1490,8 +1490,8 @@ namespace CncRemoteServer
                         int k = GetInt(cmd, "k", -1);
                         if (k >= 0 && k <= 31)
                         {
-                            // Run multi-step keys (Start breakpoint confirm, Edge Seek, CAP Calib) asynchronously so WebSocket NEVER lags!
-                            if (k == 0 || k == 16 || k == 18)
+                            // Run multi-step keys (Start/Frame/DryRun breakpoint confirm, Edge Seek, CAP Calib) asynchronously so WebSocket NEVER lags!
+                            if (k == 0 || k == 16 || k == 18 || k == 20 || k == 28)
                             {
                                 TelemetrySnapshot snapNow = GetTelemetryCopy();
                                 bool stoppedNow = _isStoppedEditable;

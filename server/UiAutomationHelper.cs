@@ -149,10 +149,10 @@ namespace CncRemoteServer
                     FastClickAt(px, py);
                     Console.WriteLine("[CTRL] Tap #" + keyIndex + " -> " + po.Label + " @(" + px + "," + py + ")");
 
-                    // If user pressed Start (0) while in BreakPoint mode, 2DCutAhead2.0 pops up a Tips dialog:
+                    // If user pressed Start (0), Frame (28), or Dry Run (20) while in BreakPoint mode, 2DCutAhead2.0 may pop up Tips:
                     // "Current breakpoint info will be delete if continue operating. Please confirm to continue. [Yes] [No]"
-                    // Since operator already confirmed Start on phone, auto-click Yes ONLY when dialog specifically mentions breakpoint!
-                    if (keyIndex == 0)
+                    // Auto-click Yes ONLY when dialog specifically mentions breakpoint!
+                    if (keyIndex == 0 || keyIndex == 20 || keyIndex == 28)
                     {
                         ConfirmBreakpointTipsIfPresentUnsafe(650);
                     }
@@ -1961,6 +1961,8 @@ namespace CncRemoteServer
                                 System.Windows.Rect dr = dlg.Current.BoundingRectangle;
                                 ClickAt((int)dr.Left + (isDisc ? 98 : 382), (int)dr.Top + (isDisc ? 435 : 485));
                             }
+                            // Auto-confirm BreakPoint "Tips -> Yes" if 2DCutAhead asks to delete current breakpoint info!
+                            ConfirmBreakpointTipsIfPresentUnsafe(750);
                             started = true;
                             Console.WriteLine("[EDGE] Started " + menuName + " inside Edge Detection dialog");
                         }
@@ -2793,9 +2795,10 @@ namespace CncRemoteServer
             {
                 AutomationElement st = FindByNameContains(dlg, "Start edge");
                 if (st == null) st = FindByNameContains(dlg, "Start");
-                if (st != null) { ClickElement(st); return Ok("Đã bấm Bắt đầu tìm cạnh!"); }
-                ClickAt((int)dr.Left + 382, (int)dr.Top + 485);
-                return Ok("Đã bấm Start edge detection!");
+                if (st != null) ClickElement(st);
+                else ClickAt((int)dr.Left + 382, (int)dr.Top + 485);
+                ConfirmBreakpointTipsIfPresentUnsafe(750);
+                return Ok("Đã bấm Bắt đầu tìm cạnh!");
             }
 
             if (btnName != null)
@@ -2915,6 +2918,18 @@ namespace CncRemoteServer
                             {
                                 string name = w.Current.Name ?? "";
                                 if (name.IndexOf(titleContains, StringComparison.OrdinalIgnoreCase) >= 0) return w;
+                                // Also check grandchild modal dialogs (e.g., "Tips" owned by "Edge Detection" or "Home setting"!)
+                                AutomationElementCollection gsub = w.FindAll(
+                                    TreeScope.Children, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Window));
+                                foreach (AutomationElement gw in gsub)
+                                {
+                                    try
+                                    {
+                                        string gname = gw.Current.Name ?? "";
+                                        if (gname.IndexOf(titleContains, StringComparison.OrdinalIgnoreCase) >= 0) return gw;
+                                    }
+                                    catch { }
+                                }
                             }
                             catch { }
                         }
