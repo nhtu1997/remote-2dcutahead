@@ -140,6 +140,26 @@ namespace CncRemoteServer
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
 
+        [DllImport("user32.dll")]
+        public static extern IntPtr SetFocus(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("kernel32.dll")]
+        public static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        public static extern IntPtr SendMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        public const uint WM_SETTEXT = 0x000C;
+        public const uint EM_SETSEL = 0x00B1;
         public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
         public const uint MOUSEEVENTF_LEFTUP = 0x0004;
         public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
@@ -151,7 +171,7 @@ namespace CncRemoteServer
 
     class Program
     {
-        public const string SERVER_VERSION = "1.6.0";
+        public const string SERVER_VERSION = "1.7.0";
 
         // Real-time AheadLog watcher flag: distinguishes true Pause vs Stopped/Editable BreakPoint (both report Modbus state=5!)
         static volatile bool _isStoppedEditable = true;
@@ -1151,7 +1171,7 @@ namespace CncRemoteServer
                     NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
                     break;
                 case "wheel":
-                    NativeWin.mouse_event(NativeWin.MOUSEEVENTF_WHEEL, 0, 0, delta, UIntPtr.Zero);
+                    UiBot.PerformCadWheel(delta);
                     break;
             }
         }
@@ -1161,9 +1181,14 @@ namespace CncRemoteServer
             if (string.IsNullOrEmpty(value)) return;
             if (action == "text")
             {
+                Bring2DCutToFrontIfMinimized();
+                Thread.Sleep(30);
                 SendKeys.SendWait(value);
                 return;
             }
+
+            // Focus 2DCutAhead2.0 & black CAD canvas before sending shortcuts so Ctrl+A / Delete / Ctrl+Q / Ctrl+Z always work!
+            UiBot.FocusCadCanvasForKey(value);
 
             // Shortcut / Special key
             Dictionary<string, byte> vkMap = new Dictionary<string, byte>(StringComparer.OrdinalIgnoreCase)
@@ -1452,17 +1477,55 @@ namespace CncRemoteServer
                     if (t == "d")
                     {
                         int k = GetInt(cmd, "k", -1);
-                        if (k >= 0 && k <= 31) resObj = UiBot.HoldControlKey(k, true);
+                        if (k >= 0 && k <= 31) resObj = UiBot.HoldControlKey(k, true, GetTelemetryCopy);
                     }
                     else if (t == "u")
                     {
                         int k = GetInt(cmd, "k", -1);
-                        if (k >= 0 && k <= 31) resObj = UiBot.HoldControlKey(k, false);
+                        if (k >= 0 && k <= 31) resObj = UiBot.HoldControlKey(k, false, GetTelemetryCopy);
                     }
                     else if (t == "tap")
                     {
                         int k = GetInt(cmd, "k", -1);
-                        if (k >= 0 && k <= 31) resObj = UiBot.TapControlKey(k, GetTelemetryCopy(), _isStoppedEditable, Config.useOpcUa, Config.opcUaUrl);
+                        if (k >= 0 && k <= 31)
+                        {
+                            // Run multi-step keys (Start breakpoint confirm, Edge Seek, CAP Calib) asynchronously so WebSocket NEVER lags!
+                            if (k == 0 || k == 16 || k == 18)
+                            {
+                                TelemetrySnapshot snapNow = GetTelemetryCopy();
+                                bool stoppedNow = _isStoppedEditable;
+                                bool opcNow = Config.useOpcUa;
+                                string opcUrlNow = Config.opcUaUrl;
+                                string logPathNow = Config.aheadLogPath;
+                                ThreadPool.QueueUserWorkItem(delegate
+                                {
+                                    Dictionary<string, object> r = UiBot.TapControlKey(k, snapNow, stoppedNow, opcNow, opcUrlNow, GetTelemetryCopy, logPathNow);
+                                    if (r != null && r.ContainsKey("ok") && !Convert.ToBoolean(r["ok"]))
+                                    {
+                                        try
+                                        {
+                                            Dictionary<string, object> ack = new Dictionary<string, object>
+                                            {
+                                                { "type", "err" },
+                                                { "error", GetStr(r, "error", "Lỗi lệnh điều khiển") }
+                                            };
+                                            JavaScriptSerializer asyncJson = new JavaScriptSerializer();
+                                            byte[] errBytes = Encoding.UTF8.GetBytes(asyncJson.Serialize(ack));
+                                            lock (sendLock)
+                                            {
+                                                if (!closed && ws != null && ws.State == WebSocketState.Open)
+                                                    ws.SendAsync(new ArraySegment<byte>(errBytes), WebSocketMessageType.Text, true, CancellationToken.None).Wait();
+                                            }
+                                        }
+                                        catch { }
+                                    }
+                                });
+                            }
+                            else
+                            {
+                                resObj = UiBot.TapControlKey(k, GetTelemetryCopy(), _isStoppedEditable, Config.useOpcUa, Config.opcUaUrl, GetTelemetryCopy, Config.aheadLogPath);
+                            }
+                        }
                     }
                     else if (t == "mod")
                     {
@@ -1488,6 +1551,15 @@ namespace CncRemoteServer
                     {
                         UiBot.ReleaseMouseHold("WS release-all");
                         ReleaseAllKeys("WS release-all");
+                    }
+                    else if (t == "ejd")
+                    {
+                        string dir = GetStr(cmd, "dir", "");
+                        resObj = UiBot.HoldModalEdgeJog(dir, true);
+                    }
+                    else if (t == "eju")
+                    {
+                        resObj = UiBot.HoldModalEdgeJog("", false);
                     }
 
                     // Send error feedback immediately if a control command failed
@@ -1652,7 +1724,7 @@ namespace CncRemoteServer
                     Dictionary<string, object> body = ReadJsonBody(req);
                     int idx = GetInt(body, "keyIndex", -1);
                     if (idx < 0 || idx > 31) { res.StatusCode = 400; WriteJson(res, Err("Invalid keyIndex")); return; }
-                    WriteJson(res, UiBot.TapControlKey(idx, GetTelemetryCopy(), _isStoppedEditable, Config.useOpcUa, Config.opcUaUrl));
+                    WriteJson(res, UiBot.TapControlKey(idx, GetTelemetryCopy(), _isStoppedEditable, Config.useOpcUa, Config.opcUaUrl, GetTelemetryCopy, Config.aheadLogPath));
                     return;
                 }
 
@@ -1755,7 +1827,16 @@ namespace CncRemoteServer
                     int idx = GetInt(body, "keyIndex", -1);
                     bool pressed = GetBool(body, "pressed", false);
                     if (idx < 0 || idx > 31) { res.StatusCode = 400; WriteJson(res, Err("Invalid keyIndex")); return; }
-                    WriteJson(res, UiBot.HoldControlKey(idx, pressed));
+                    WriteJson(res, UiBot.HoldControlKey(idx, pressed, GetTelemetryCopy));
+                    return;
+                }
+
+                if (path == "/api/edge-jog" && req.HttpMethod == "POST")
+                {
+                    Dictionary<string, object> body = ReadJsonBody(req);
+                    string dir = GetStr(body, "dir", "");
+                    bool pressed = GetBool(body, "pressed", false);
+                    WriteJson(res, UiBot.HoldModalEdgeJog(dir, pressed));
                     return;
                 }
 
@@ -2067,7 +2148,7 @@ namespace CncRemoteServer
                         if (!full.StartsWith(root, StringComparison.OrdinalIgnoreCase)) { res.StatusCode = 400; WriteJson(res, Err("File thông số không hợp lệ")); return; }
                         body["fullPath"] = full;
                     }
-                    WriteJson(res, UiBot.Execute(action, body));
+                    WriteJson(res, UiBot.Execute(action, body, GetTelemetryCopy, Config.aheadLogPath));
                     return;
                 }
 

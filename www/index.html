@@ -434,7 +434,7 @@
         <div class="card">
           <div class="card-title">Cập nhật App Android từ GitHub</div>
           <div class="info-note">
-            Phiên bản hiện tại: <strong id="lblAppVersion">v1.6.0</strong>
+            Phiên bản hiện tại: <strong id="lblAppVersion">v1.7.0</strong>
             <span id="lblPlatformTag" class="badge">Web</span>
           </div>
           <div class="form-group">
@@ -620,21 +620,24 @@
         </label>
       </div>
 
-      <!-- ZERO REF OPTION INSIDE SHAPE BUILDER -->
-      <div class="form-group" style="margin-top:4px;">
-        <label>🎯 Chọn gốc Zero Ref áp dụng ngay</label>
-        <select id="selShapeZeroRef" class="select-sm" style="width:100%;padding:8px;">
-          <option value="none">Giữ nguyên mặc định</option>
-          <option value="Center" selected>Center (Chính giữa — khuyên cho hình tròn)</option>
-          <option value="Top Right">Top Right (Trên-Phải)</option>
-          <option value="Top Left">Top Left (Trên-Trái)</option>
-          <option value="Bottom Right">Bottom Right (Dưới-Phải)</option>
-          <option value="Bottom Left">Bottom Left (Dưới-Trái)</option>
-          <option value="Top">Top (Trên)</option>
-          <option value="Bottom">Bottom (Dưới)</option>
-          <option value="Left">Left (Trái)</option>
-          <option value="Right">Right (Phải)</option>
-        </select>
+      <!-- ZERO REF 9-BUTTON GRID INSIDE SHAPE BUILDER (Per Page 2 visual mockup!) -->
+      <div class="form-group" style="margin-top:6px;">
+        <div class="shape-zref-hdr">
+          <label style="margin:0;">🎯 Chọn gốc Zero Ref áp dụng ngay</label>
+          <button type="button" class="zref-none-btn" data-shape-zref="none">Không đổi</button>
+        </div>
+        <div class="pos9-grid shape-zref-grid">
+          <button type="button" class="btn btn-secondary btn-sm" data-shape-zref="Top Left">↖ Trên-Trái</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-shape-zref="Top">⬆ Trên</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-shape-zref="Top Right">↗ Trên-Phải</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-shape-zref="Left">⬅ Trái</button>
+          <button type="button" class="btn btn-secondary btn-sm active" data-shape-zref="Center">⌖ Giữa</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-shape-zref="Right">➡ Phải</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-shape-zref="Bottom Left">↙ Dưới-Trái</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-shape-zref="Bottom">⬇ Dưới</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-shape-zref="Bottom Right">↘ Dưới-Phải</button>
+        </div>
+        <div class="info-note" style="margin-top:5px;">✨ Tự động: Chọn tất cả → <strong>Sort → Smaller Shape Prior</strong> (ưu tiên cắt lỗ nhỏ trước).</div>
       </div>
 
       <div class="modal-actions">
@@ -729,29 +732,84 @@
     </div>
   </div>
 
-  <!-- MODAL: EDGE DETECTION -->
+  <!-- MODAL: EDGE DETECTION (3 FULL MODES: AUTO FINDEDGE / MANUAL P1-P2 + JOG / DISC CENTERING) -->
   <div id="modalEdge" class="modal-backdrop hidden">
-    <div class="modal-box">
+    <div class="modal-box modal-shape">
       <h3>📐 Edge Detection — Tìm cạnh &amp; Định tâm</h3>
-      <div class="card-title" style="margin-bottom:6px;">1. Chọn chế độ trên thanh CNC</div>
-      <div class="edge-grid">
-        <button class="btn btn-primary btn-sm" data-edge="auto">🤖 Auto FindEdge</button>
-        <button class="btn btn-primary btn-sm" data-edge="manual">✋ Manual FindEdge</button>
-        <button class="btn btn-primary btn-sm" data-edge="disc">⭕ Định tâm tròn (Disc)</button>
-        <button class="btn btn-danger btn-sm" data-edge="clear_angle">🗑 Xóa góc tìm cạnh</button>
+
+      <div class="shape-tabs">
+        <button type="button" class="shape-tab active" data-edgetab="auto">🤖 Tự động</button>
+        <button type="button" class="shape-tab" data-edgetab="manual">✋ Tay (P1-P2)</button>
+        <button type="button" class="shape-tab" data-edgetab="disc">⭕ Phôi tròn</button>
       </div>
-      <div class="card-title" style="margin:12px 0 6px;">2. Thao tác hộp thoại đang mở</div>
-      <div class="pos9-grid">
-        <button class="btn btn-secondary btn-sm" data-edge="p1">📍 Điểm P1</button>
-        <button class="btn btn-secondary btn-sm" data-edge="p2">📍 Điểm P2</button>
-        <button class="btn btn-primary btn-sm" data-edge="complete">✔ Complete</button>
-        <button class="btn btn-primary btn-sm" data-edge="start">▶ Start Edge</button>
-        <button class="btn btn-secondary btn-sm" data-edge="save">💾 Save</button>
-        <button class="btn btn-danger btn-sm" data-edge="stop">⏹ Stop</button>
+
+      <!-- TAB 1: AUTO FINDEDGE -->
+      <div id="edgePane-auto" class="edge-pane">
+        <p style="margin-bottom:8px;">Tự kiểm tra tích <strong>Auto identified sheet size</strong> → bấm <strong>Start edge detection</strong> → đợi dò 3 điểm xong → tự bấm <strong>Save</strong>.</p>
+        <button type="button" class="btn btn-primary btn-block" data-edge="auto_run" style="padding:11px 10px;margin-bottom:8px;">
+          🤖 Chạy Tìm cạnh Tự động 1 chạm (Start → Save)
+        </button>
+        <div class="edge-grid">
+          <button type="button" class="btn btn-secondary btn-sm" data-edge="auto">📂 Chỉ mở bảng</button>
+          <button type="button" class="btn btn-primary btn-sm" data-edge="start">▶ Start Edge</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-edge="save">💾 Save</button>
+          <button type="button" class="btn btn-danger btn-sm" data-edge="stop">⏹ Stop</button>
+        </div>
+        <button type="button" class="btn btn-danger btn-sm btn-block" data-edge="clear_angle" style="margin-top:8px;">🗑 Xóa góc tìm cạnh (Clear Angle)</button>
       </div>
+
+      <!-- TAB 2: MANUAL FINDEDGE (AXIS X/Y + MODAL JOG + P1/P2 + COMPLETE) -->
+      <div id="edgePane-manual" class="edge-pane hidden">
+        <button type="button" class="btn btn-primary btn-block" data-edge="manual" style="margin-bottom:8px;">
+          1. ✋ Mở hộp thoại Manual FindEdge
+        </button>
+        <div class="card-title" style="margin-bottom:5px;">2. Chọn trục định hướng (With Axis)</div>
+        <div class="edge-grid" style="margin-bottom:8px;">
+          <button type="button" class="btn btn-secondary btn-sm" data-edge="axis_x">↔ Theo Trục X</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-edge="axis_y">↕ Theo Trục Y</button>
+        </div>
+        <div class="card-title" style="margin-bottom:5px;">3. Di chuyển đầu cắt tới điểm P1 / P2 (nhấn giữ)</div>
+        <div class="edge-jog-grid">
+          <div class="ej-sp"></div>
+          <button type="button" class="pk pk-blue ej-btn" data-edge-jog="yp">▲<small>Y+</small></button>
+          <div class="ej-sp"></div>
+          <button type="button" class="pk pk-z ej-btn" data-edge-jog="zp">Z↑</button>
+
+          <button type="button" class="pk pk-blue ej-btn" data-edge-jog="xm">◀<small>X-</small></button>
+          <button type="button" class="pk pk-yellow ej-btn" data-edge="jog_fast">🏃<small>Nhanh</small></button>
+          <button type="button" class="pk pk-blue ej-btn" data-edge-jog="xp">▶<small>X+</small></button>
+          <button type="button" class="pk pk-z ej-btn" data-edge-jog="zm">Z↓</button>
+
+          <div class="ej-sp"></div>
+          <button type="button" class="pk pk-blue ej-btn" data-edge-jog="ym">▼<small>Y-</small></button>
+          <div class="ej-sp"></div>
+          <div class="ej-sp"></div>
+        </div>
+        <div class="card-title" style="margin:8px 0 5px;">4. Lấy điểm &amp; Hoàn tất</div>
+        <div class="pos9-grid">
+          <button type="button" class="btn btn-secondary btn-sm" data-edge="p1">📍 Lấy P1</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-edge="p2">📍 Lấy P2</button>
+          <button type="button" class="btn btn-primary btn-sm" data-edge="complete">✔ Complete</button>
+        </div>
+      </div>
+
+      <!-- TAB 3: DISC CENTERING -->
+      <div id="edgePane-disc" class="edge-pane hidden">
+        <p style="margin-bottom:8px;">Mở <strong>Disc centering</strong> → bấm <strong>Start edge detection</strong> → dò 3 điểm định tâm tròn xong → tự bấm <strong>Save</strong>.</p>
+        <button type="button" class="btn btn-primary btn-block" data-edge="disc_run" style="padding:11px 10px;margin-bottom:8px;">
+          ⭕ Chạy Định tâm tròn 1 chạm (Start → Save)
+        </button>
+        <div class="edge-grid">
+          <button type="button" class="btn btn-secondary btn-sm" data-edge="disc">📂 Chỉ mở bảng</button>
+          <button type="button" class="btn btn-primary btn-sm" data-edge="start">▶ Start Edge</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-edge="save">💾 Save</button>
+          <button type="button" class="btn btn-danger btn-sm" data-edge="stop">⏹ Stop</button>
+        </div>
+      </div>
+
       <div class="modal-actions" style="margin-top:12px;">
-        <button class="btn btn-secondary btn-sm" data-edge="cancel">Đóng hộp thoại PC</button>
-        <button class="btn btn-danger btn-sm" data-close-modal="modalEdge">Đóng</button>
+        <button type="button" class="btn btn-secondary btn-sm" data-edge="cancel">Đóng hộp thoại PC</button>
+        <button type="button" class="btn btn-danger btn-sm" data-close-modal="modalEdge">Đóng</button>
       </div>
     </div>
   </div>

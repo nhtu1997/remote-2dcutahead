@@ -445,6 +445,31 @@ html, body {
 .safe-coord-row input { padding: 7px 8px; font-size: 13px; font-family: "Consolas", monospace; }
 .pos9-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
 .edge-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; }
+.shape-zref-hdr { display: flex; align-items: center; justify-content: space-between; margin-bottom: 5px; }
+.zref-none-btn {
+  background: var(--surface2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.zref-none-btn.active, .shape-zref-grid .btn.active {
+  background: var(--primary);
+  color: #fff;
+  border-color: #60a5fa;
+  box-shadow: 0 0 8px rgba(59, 130, 246, 0.55);
+}
+.shape-zref-grid .btn { padding: 7px 4px; font-size: 11.5px; }
+.edge-jog-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+.ej-btn { min-height: 46px !important; font-size: 15px !important; padding: 4px 2px !important; }
+.ej-sp { min-height: 46px; }
 .scale-inputs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .steel-actions { display: flex; gap: 5px; }
 

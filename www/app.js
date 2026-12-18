@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "1.6.0";
+  const APP_VERSION = "1.7.0";
   const DEFAULT_PIN = "130397";
   const isAndroid = typeof window.AndroidBridge !== "undefined";
 
@@ -25,11 +25,14 @@
     mouseMode: "view",
     isDragging: false,
     holdingKey: null,
+    holdingEdgeJog: null,
     holdPingTimer: null,
     fnHeld: false,
     modHeld: { 27: false, 31: false },
     safeMoveRunning: false,
     activeShapeTab: "circle",
+    shapeZeroRef: "Center",
+    activeEdgeTab: "auto",
     safePoints: {
       top_left: { label: "Góc Trên Bên Trái", x: 0, y: 0 },
       top_right: { label: "Góc Trên Bên Phải", x: 2050, y: 0 },
@@ -556,10 +559,10 @@
 
   // ==================== INSTANT KEY CONTROL (WS <5ms + FN / FAST / STEP HOLD) ====================
   function ensureHoldPingLoop() {
-    const needPing = state.holdingKey !== null || state.modHeld[27] || state.modHeld[31];
+    const needPing = state.holdingKey !== null || state.holdingEdgeJog !== null || state.modHeld[27] || state.modHeld[31];
     if (needPing && !state.holdPingTimer) {
       state.holdPingTimer = setInterval(() => {
-        if (state.holdingKey !== null || state.modHeld[27] || state.modHeld[31]) {
+        if (state.holdingKey !== null || state.holdingEdgeJog !== null || state.modHeld[27] || state.modHeld[31]) {
           if (!wsSend({ t: "p" })) apiJson("/api/key/ping", {}).catch(() => {});
         } else {
           clearInterval(state.holdPingTimer);
@@ -660,8 +663,32 @@
     apiJson("/api/key/hold", { keyIndex: prev, pressed: false }).catch(() => {});
   }
 
+  function startEdgeJog(dir, el) {
+    if (state.holdingEdgeJog === dir) return;
+    if (state.holdingEdgeJog !== null) stopEdgeJog();
+    state.holdingEdgeJog = dir;
+    if (el) el.classList.add("holding");
+    haptic(18);
+    ensureHoldPingLoop();
+    if (wsSend({ t: "ejd", dir })) return;
+    apiJson("/api/edge-jog", { dir, pressed: true }).then((r) => {
+      if (r && !r.ok) { showToast("❌ " + (r.error || "Hộp thoại Manual FindEdge chưa mở")); stopEdgeJog(dir); }
+    }).catch(() => stopEdgeJog(dir));
+  }
+
+  function stopEdgeJog(onlyDir) {
+    if (onlyDir !== undefined && state.holdingEdgeJog !== onlyDir) return;
+    document.querySelectorAll("[data-edge-jog].holding").forEach((el) => el.classList.remove("holding"));
+    if (state.holdingEdgeJog === null) { ensureHoldPingLoop(); return; }
+    state.holdingEdgeJog = null;
+    ensureHoldPingLoop();
+    if (wsSend({ t: "eju" })) return;
+    apiJson("/api/edge-jog", { dir: "", pressed: false }).catch(() => {});
+  }
+
   function releaseAllKeys() {
     stopHold();
+    stopEdgeJog();
     setModHold(27, false);
     setModHold(31, false);
     setFnHold(false);
@@ -1119,6 +1146,24 @@
     return isNaN(v) ? 0 : v;
   }
 
+  function setShapeZeroRef(pos) {
+    state.shapeZeroRef = pos || "none";
+    document.querySelectorAll("[data-shape-zref]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.shapeZref === state.shapeZeroRef);
+    });
+  }
+
+  function switchEdgeTab(tab) {
+    state.activeEdgeTab = tab;
+    document.querySelectorAll("[data-edgetab]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.edgetab === tab);
+    });
+    ["auto", "manual", "disc"].forEach((k) => {
+      const p = $("edgePane-" + k);
+      if (p) p.classList.toggle("hidden", k !== tab);
+    });
+  }
+
   function switchShapeTab(kind) {
     state.activeShapeTab = kind;
     document.querySelectorAll("[data-shapetab]").forEach((b) => {
@@ -1129,9 +1174,7 @@
       if (f) f.classList.toggle("hidden", k !== kind);
     });
     // Smart default Zero Ref: Center for Circle, Top Right for Rect/Triangle
-    if ($("selShapeZeroRef")) {
-      $("selShapeZeroRef").value = (kind === "circle") ? "Center" : "Top Right";
-    }
+    setShapeZeroRef(kind === "circle" ? "Center" : "Top Right");
     renderShapePreview();
   }
 
@@ -1274,7 +1317,7 @@
 
   async function submitCreateShape() {
     const kind = state.activeShapeTab;
-    const zeroRef = $("selShapeZeroRef") ? $("selShapeZeroRef").value : "none";
+    const zeroRef = state.shapeZeroRef || "none";
     let payload = { kind, zeroRef };
     if (kind === "circle") {
       payload.outerD = pNum("shCirOuter");
@@ -1578,8 +1621,8 @@
       btn.addEventListener("lostpointercapture", endFn);
     });
 
-    window.addEventListener("blur", () => { stopHold(); setModHold(27, false); setModHold(31, false); setFnHold(false); });
-    document.addEventListener("visibilitychange", () => { if (document.hidden) { stopHold(); setModHold(27, false); setModHold(31, false); setFnHold(false); } });
+    window.addEventListener("blur", () => { stopHold(); stopEdgeJog(); setModHold(27, false); setModHold(31, false); setFnHold(false); });
+    document.addEventListener("visibilitychange", () => { if (document.hidden) { stopHold(); stopEdgeJog(); setModHold(27, false); setModHold(31, false); setFnHold(false); } });
 
     // Bottom Navigation
     document.querySelectorAll(".nav-btn").forEach((btn) => {
@@ -1740,10 +1783,17 @@
       btn.addEventListener("click", () => triggerSafeMove(btn.dataset.safepos));
     });
 
-    // Parametric Shape Builder tabs, live preview & submit
+    // Parametric Shape Builder tabs, 9-button Zero Ref grid, live preview & submit
     document.querySelectorAll("[data-shapetab]").forEach((btn) => {
       btn.addEventListener("click", () => switchShapeTab(btn.dataset.shapetab));
     });
+    document.querySelectorAll("[data-shape-zref]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        haptic(15);
+        setShapeZeroRef(btn.dataset.shapeZref);
+      });
+    });
+    setShapeZeroRef("Center");
     [
       "shCirOuter", "shCirInner", "shCirBolts", "shCirBoltD", "shCirPcd",
       "shRectW", "shRectH", "shRectCenterD", "shRectCenterX", "shRectCenterY", "shRectBoltD", "shRectMarginX", "shRectMarginY",
@@ -1802,11 +1852,34 @@
       });
     });
 
-    // Edge Detect
+    // Edge Detect tabs, buttons & modal Jog pad
+    document.querySelectorAll("[data-edgetab]").forEach((btn) => {
+      btn.addEventListener("click", () => switchEdgeTab(btn.dataset.edgetab));
+    });
     document.querySelectorAll("[data-edge]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        await runWorkflow("edge-detect", { mode: btn.dataset.edge });
+        const m = btn.dataset.edge;
+        if (m === "auto_run" || m === "disc_run") closeModal("modalEdge");
+        await runWorkflow("edge-detect", { mode: m });
       });
+    });
+    document.querySelectorAll("[data-edge-jog]").forEach((btn) => {
+      const dir = btn.dataset.edgeJog;
+      btn.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        btn._pid = e.pointerId;
+        try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+        startEdgeJog(dir, btn);
+      });
+      const endEj = (e) => {
+        if (btn._pid !== undefined && e.pointerId !== btn._pid) return;
+        btn._pid = undefined;
+        e.preventDefault();
+        stopEdgeJog(dir);
+      };
+      btn.addEventListener("pointerup", endEj);
+      btn.addEventListener("pointercancel", endEj);
+      btn.addEventListener("lostpointercapture", endEj);
     });
 
     // Settings

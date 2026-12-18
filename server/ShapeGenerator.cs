@@ -99,11 +99,8 @@ namespace CncRemoteServer
                 }
 
                 AppendHeader(sb);
-                // Outer circle
-                AddCircle(sb, 0, 0, outerD / 2.0, "0");
-                // Optional inner hole
-                if (innerD > 0) AddCircle(sb, 0, 0, innerD / 2.0, "0");
-                // Optional bolt hole circle (1st hole at 12 o'clock = 90 deg, clockwise evenly)
+                // Smallest shapes first so cutting order naturally prioritizes inner bolt holes -> inner bore -> outer circle!
+                // 1. Optional bolt hole circle (1st hole at 12 o'clock = 90 deg, clockwise evenly)
                 if (hasBolts)
                 {
                     double rPcd = pcd / 2.0;
@@ -115,6 +112,10 @@ namespace CncRemoteServer
                         AddCircle(sb, rPcd * Math.Cos(rad), rPcd * Math.Sin(rad), rBolt, "0");
                     }
                 }
+                // 2. Optional inner hole
+                if (innerD > 0) AddCircle(sb, 0, 0, innerD / 2.0, "0");
+                // 3. Outer circle LAST
+                AddCircle(sb, 0, 0, outerD / 2.0, "0");
                 AppendFooter(sb);
 
                 fileName = "MatBich_D" + FmtTag(outerD);
@@ -163,14 +164,7 @@ namespace CncRemoteServer
                 }
 
                 AppendHeader(sb);
-                // Outer rectangle (0,0) -> (w,h)
-                AddLine(sb, 0, 0, w, 0, "0");
-                AddLine(sb, w, 0, w, h, "0");
-                AddLine(sb, w, h, 0, h, "0");
-                AddLine(sb, 0, h, 0, 0, "0");
-                // Center hole
-                if (hasCenter) AddCircle(sb, cx, cy, centerHoleD / 2.0, "0");
-                // 4 corner bolt holes
+                // Smallest shapes first: 4 corner bolt holes -> center hole -> outer rectangle LAST!
                 if (hasBolts)
                 {
                     double rb = boltHoleD / 2.0;
@@ -179,6 +173,12 @@ namespace CncRemoteServer
                     AddCircle(sb, w - mx, h - my, rb, "0");
                     AddCircle(sb, mx, h - my, rb, "0");
                 }
+                if (hasCenter) AddCircle(sb, cx, cy, centerHoleD / 2.0, "0");
+                // Outer rectangle (0,0) -> (w,h)
+                AddLine(sb, 0, 0, w, 0, "0");
+                AddLine(sb, w, 0, w, h, "0");
+                AddLine(sb, w, h, 0, h, "0");
+                AddLine(sb, 0, h, 0, 0, "0");
                 AppendFooter(sb);
 
                 fileName = "BanMa_" + FmtTag(w) + "x" + FmtTag(h);
