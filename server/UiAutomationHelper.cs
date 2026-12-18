@@ -2063,6 +2063,23 @@ namespace CncRemoteServer
             }
         }
 
+        private static void SelectAllOnCadCanvasUnsafe(Rectangle r)
+        {
+            Rectangle cadRect;
+            FindCadCanvasHwnd(out cadRect);
+            int cx = (cadRect.Width >= 200) ? (cadRect.Left + 28) : (r.Left + 90);
+            int cy = (cadRect.Height >= 100) ? (cadRect.Top + 28) : (r.Top + 320);
+            FastClickAt(cx, cy);
+            Thread.Sleep(70);
+            NativeWin.keybd_event(0x11, 0, 0, UIntPtr.Zero);
+            NativeWin.keybd_event((byte)'A', 0, 0, UIntPtr.Zero);
+            Thread.Sleep(25);
+            NativeWin.keybd_event((byte)'A', 0, NativeWin.KEYEVENTF_KEYUP, UIntPtr.Zero);
+            NativeWin.keybd_event(0x11, 0, NativeWin.KEYEVENTF_KEYUP, UIntPtr.Zero);
+            Thread.Sleep(140);
+            Console.WriteLine("[CAD] Selected all objects on canvas (Ctrl+A)");
+        }
+
         // ==================== SORT: SMALLER SHAPE PRIOR (Favorites -> Sort -> Smaller Shape Prior) ====================
         private static Dictionary<string, object> DoSortSmallerShapePrior()
         {
@@ -2070,18 +2087,7 @@ namespace CncRemoteServer
             if (!Focus2DCut(out r)) return Fail("Không tìm thấy cửa sổ 2DCutAhead2.0");
 
             // 1. Focus blank corner of black CAD canvas & press Ctrl+A to select ALL objects (holes + outer contour)
-            Rectangle cadRect;
-            FindCadCanvasHwnd(out cadRect);
-            int cx = (cadRect.Width >= 200) ? (cadRect.Left + 28) : (r.Left + 90);
-            int cy = (cadRect.Height >= 100) ? (cadRect.Top + 28) : (r.Top + 320);
-            FastClickAt(cx, cy);
-            Thread.Sleep(60);
-            NativeWin.keybd_event(0x11, 0, 0, UIntPtr.Zero);
-            NativeWin.keybd_event((byte)'A', 0, 0, UIntPtr.Zero);
-            Thread.Sleep(25);
-            NativeWin.keybd_event((byte)'A', 0, NativeWin.KEYEVENTF_KEYUP, UIntPtr.Zero);
-            NativeWin.keybd_event(0x11, 0, NativeWin.KEYEVENTF_KEYUP, UIntPtr.Zero);
-            Thread.Sleep(140);
+            SelectAllOnCadCanvasUnsafe(r);
 
             // 2. Switch to Favorites tab (76, 40) -> click Sort dropdown arrow (724, 118)
             ClickAt(r.Left + 76, r.Top + 40);
@@ -2141,12 +2147,15 @@ namespace CncRemoteServer
             }
             Thread.Sleep(180);
 
-            // Apply requested Zero Ref immediately if chosen!
+            // Apply requested Zero Ref immediately if chosen, then leave ALL objects selected (Ctrl+A)!
             if (!string.IsNullOrWhiteSpace(zeroRef) && !zeroRef.Equals("none", StringComparison.OrdinalIgnoreCase))
             {
                 lock (UiLock)
                 {
                     DoZeroRef(zeroRef, false);
+                    Thread.Sleep(160);
+                    Rectangle rr;
+                    if (Focus2DCut(out rr)) SelectAllOnCadCanvasUnsafe(rr);
                 }
             }
 
@@ -2354,12 +2363,16 @@ namespace CncRemoteServer
             if (!FillAndConfirmFileDialog(fullPath, null, 3500))
                 return Fail("Không thấy hộp thoại Mở file bật lên (hãy kiểm tra màn hình 2DCutAhead2.0)");
 
-            // DXF / DWG imports pop up "Color correspondence process" -> auto-click OK so Sort & Zero Ref run cleanly!
+            // DXF / DWG imports pop up "Color correspondence process" -> auto-click OK, then Ctrl+A to select all imported shapes!
             string ext = (Path.GetExtension(fullPath) ?? "").ToLowerInvariant();
             bool isCad = (ext == ".dxf" || ext == ".dwg");
             ConfirmColorCorrespondenceIfPresentUnsafe(isCad ? 2600 : 450);
 
-            return Ok("Đã nạp bản vẽ: " + Path.GetFileName(fullPath));
+            Thread.Sleep(350);
+            Rectangle rAfter;
+            if (Focus2DCut(out rAfter)) SelectAllOnCadCanvasUnsafe(rAfter);
+
+            return Ok("Đã nạp bản vẽ & chọn tất cả đối tượng: " + Path.GetFileName(fullPath));
         }
 
         private static Dictionary<string, object> DoOpenLayer()
