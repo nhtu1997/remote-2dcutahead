@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "1.8.3";
+  const APP_VERSION = "1.9.0";
   const DEFAULT_PIN = "130397";
   const isAndroid = typeof window.AndroidBridge !== "undefined";
 
@@ -420,6 +420,7 @@
 
   let _lastVerifiedStepsSig = "";
   let _lastSeenVerifiedKey = "";
+  let _dismissedVerifiedSig = "";
 
   function renderVerifiedBanner(lv) {
     const banner = $("verifiedBanner");
@@ -430,13 +431,17 @@
       banner.classList.add("hidden");
       return;
     }
+    const sig = level + "|" + msg;
+    if (sig === _dismissedVerifiedSig) {
+      banner.classList.add("hidden");
+      return;
+    }
     const isFail = level === "fail";
     banner.classList.remove("hidden");
     banner.classList.toggle("fail", isFail);
     $("verifiedBannerIcon").textContent = isFail ? "❌" : "✅";
     $("verifiedBannerMsg").textContent = msg;
 
-    const sig = level + "|" + msg;
     if (sig !== _lastSeenVerifiedKey) {
       _lastSeenVerifiedKey = sig;
       if (isFail) haptic(90);
@@ -686,8 +691,10 @@
   function setModHold(idx, pressed, el) {
     if (!!state.modHeld[idx] === !!pressed) return;
     state.modHeld[idx] = !!pressed;
-    const targetEl = el || (idx === 27 ? $("btnHoldFast") : $("btnHoldStep"));
-    if (targetEl) targetEl.classList.toggle("holding", !!pressed);
+    document.querySelectorAll('[data-mod-hold="' + idx + '"]').forEach((btn) => {
+      btn.classList.toggle("holding", !!pressed);
+    });
+    if (el) el.classList.toggle("holding", !!pressed);
     if (pressed) haptic(18);
     ensureHoldPingLoop();
     if (!wsSend({ t: "mod", k: idx, v: pressed ? 1 : 0 })) {
@@ -705,6 +712,13 @@
     }
     if (confirmKind === "start" && state.confirmStart) {
       const ok = await showConfirm("Xác nhận Bắt đầu cắt (Start)", "Bạn chắc chắn bàn cắt đã an toàn để máy chạy?");
+      if (!ok) return;
+    }
+    if (confirmKind === "calib") {
+      const ok = await showConfirm(
+        "🎯 Xác nhận Cân chỉnh đầu cắt (CAP Calib)",
+        "Máy sẽ mở Manual Calibrate và hạ trục Z xuống sát tấm tôn để cân chỉnh điện dung. Đảm bảo đầu cắt đang nằm phía trên tấm tôn phẳng?"
+      );
       if (!ok) return;
     }
     haptic(22);
@@ -1452,6 +1466,10 @@
   function closeModal(id) {
     const el = $(id);
     if (el) el.classList.add("hidden");
+    if (id === "modalEdge") {
+      stopEdgeJog();
+      if (state.modHeld[31]) setModHold(31, false);
+    }
   }
 
   // ==================== SETTINGS & GITHUB UPDATE ====================
@@ -1478,6 +1496,7 @@
         if ($("cfgSafeRoY")) $("cfgSafeRoY").value = s.safeRoY !== undefined ? s.safeRoY : 286.21;
         if ($("cfgAutoLaunch2DCut")) $("cfgAutoLaunch2DCut").checked = s.autoLaunch2DCut !== false;
         if ($("cfgAutoLaunchDelay")) $("cfgAutoLaunchDelay").value = s.autoLaunchDelaySec !== undefined ? s.autoLaunchDelaySec : 6;
+        if ($("cfgAutoConfirmBpTips")) $("cfgAutoConfirmBpTips").checked = s.autoConfirmBreakpointTips !== false;
         if ($("cfgUseOpcUa")) $("cfgUseOpcUa").checked = !!s.useOpcUa;
         if ($("cfgOpcUaUrl")) $("cfgOpcUaUrl").value = s.opcUaUrl || "opc.tcp://127.0.0.1:4840/EMServer";
       }
@@ -1520,6 +1539,7 @@
       safeRoY: $("cfgSafeRoY") ? (parseFloat($("cfgSafeRoY").value) || 286.21) : 286.21,
       autoLaunch2DCut: $("cfgAutoLaunch2DCut") ? !!$("cfgAutoLaunch2DCut").checked : true,
       autoLaunchDelaySec: $("cfgAutoLaunchDelay") ? (parseInt($("cfgAutoLaunchDelay").value, 10) || 6) : 6,
+      autoConfirmBreakpointTips: $("cfgAutoConfirmBpTips") ? !!$("cfgAutoConfirmBpTips").checked : true,
       useOpcUa: !!($("cfgUseOpcUa") && $("cfgUseOpcUa").checked),
       opcUaUrl: $("cfgOpcUaUrl") ? $("cfgOpcUaUrl").value.trim() : "opc.tcp://127.0.0.1:4840/EMServer"
     };
@@ -1650,12 +1670,12 @@
     btnFn.addEventListener("pointercancel", endFnHold);
     btnFn.addEventListener("lostpointercapture", endFnHold);
 
-    // One-shot tap buttons: fire on pointerdown for instant hardware-remote feel (keep Start on click for safety)
+    // One-shot tap buttons: fire on pointerdown for instant hardware-remote feel (keep Start & CAP Calib on click for scroll/tap safety)
     document.querySelectorAll("[data-tap]").forEach((btn) => {
       const idx = Number(btn.dataset.tap);
       const needFn = btn.dataset.needFn === "1";
       const confirmKind = btn.dataset.confirm || null;
-      if (confirmKind === "start") {
+      if (confirmKind === "start" || confirmKind === "calib") {
         btn.addEventListener("click", () => tapKey(idx, confirmKind, needFn));
       } else {
         btn.addEventListener("pointerdown", (e) => {
@@ -1978,6 +1998,11 @@
     $("btnUseLan").onclick = () => switchServer($("cfgLanUrl").value.trim());
     $("btnUseTailscale").onclick = () => switchServer($("cfgTailscaleUrl").value.trim());
     if ($("btnResetSteps")) $("btnResetSteps").onclick = resetVerifiedSteps;
+    if ($("btnDismissVerified")) $("btnDismissVerified").onclick = (e) => {
+      e.stopPropagation();
+      _dismissedVerifiedSig = _lastSeenVerifiedKey;
+      if ($("verifiedBanner")) $("verifiedBanner").classList.add("hidden");
+    };
     if ($("verifiedBanner")) $("verifiedBanner").onclick = () => {
       const navAlerts = document.querySelector('.nav-btn[data-tab="alerts"]');
       if (navAlerts) navAlerts.click();

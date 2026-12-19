@@ -53,6 +53,7 @@ namespace CncRemoteServer
         public double safeRoY = 286.21;
         public bool autoLaunch2DCut = true;
         public int autoLaunchDelaySec = 6;
+        public bool autoConfirmBreakpointTips = true;
         public string cutAheadExePath = @"C:\RaytoolSoftware\2DCutAhead2.0\2DCutAhead2.0.exe";
         public bool useOpcUa = false;
         public string opcUaUrl = "opc.tcp://127.0.0.1:4840/EMServer";
@@ -174,7 +175,7 @@ namespace CncRemoteServer
 
     class Program
     {
-        public const string SERVER_VERSION = "1.8.3";
+        public const string SERVER_VERSION = "1.9.0";
 
         // Real-time AheadLog watcher flag: distinguishes true Pause vs Stopped/Editable BreakPoint (both report Modbus state=5!)
         static volatile bool _isStoppedEditable = true;
@@ -380,6 +381,9 @@ namespace CncRemoteServer
             Thread tHeartbeat = new Thread(WirelessHeartbeatLoop) { IsBackground = true };
             tHeartbeat.Start();
 
+            Thread tTipsWatch = new Thread(BreakpointTipsWatcherLoop) { IsBackground = true };
+            tTipsWatch.Start();
+
             // Auto-launch 2DCutAhead2.0 on Windows boot if enabled & not already running
             if (Config.autoLaunch2DCut)
             {
@@ -520,6 +524,7 @@ namespace CncRemoteServer
                 { 1072, "Lỗi theo dõi chiều cao vượt ngưỡng khi đang cắt" },
                 { 1111, "Sau khi thay bép, điện dung tăng >1000 — cần kiểm tra & cân chỉnh" },
                 { 1117, "Đã tắt tia Laser khẩn cấp do có báo động" },
+                { 9011, "Lỗi chuyển chế độ Auto→Thủ công tạm thời (EMC_AXIS_ABORT/JOG) — bấm Dừng / Xóa lỗi 1 lần là hết, không ảnh hưởng phần cứng" },
                 { 9036, "Trục Y chạm giới hạn cứng trên (Max)" },
                 { 9044, "Trục Y chạm công tắc giới hạn cứng" },
                 { 9045, "Trục Y chạm giới hạn cứng dưới (Min)" },
@@ -1024,6 +1029,31 @@ namespace CncRemoteServer
                 }
                 catch { }
                 Thread.Sleep(1200);
+            }
+        }
+
+        // ==================== ALWAYS-ON BREAKPOINT TIPS AUTO-YES WATCHER ====================
+        static void BreakpointTipsWatcherLoop()
+        {
+            while (true)
+            {
+                try
+                {
+                    bool enabled;
+                    lock (ConfigLock) { enabled = Config.autoConfirmBreakpointTips; }
+                    if (!enabled)
+                    {
+                        Thread.Sleep(400);
+                        continue;
+                    }
+                    if (UiBot.TryAutoConfirmBreakpointTipsBackground())
+                    {
+                        Thread.Sleep(350);
+                        continue;
+                    }
+                }
+                catch { }
+                Thread.Sleep(150);
             }
         }
 
@@ -2370,6 +2400,7 @@ namespace CncRemoteServer
                             { "safeRoY", Config.safeRoY },
                             { "autoLaunch2DCut", Config.autoLaunch2DCut },
                             { "autoLaunchDelaySec", Config.autoLaunchDelaySec },
+                            { "autoConfirmBreakpointTips", Config.autoConfirmBreakpointTips },
                             { "cutAheadExePath", Config.cutAheadExePath },
                             { "useOpcUa", Config.useOpcUa },
                             { "opcUaUrl", Config.opcUaUrl }
@@ -2411,6 +2442,7 @@ namespace CncRemoteServer
                         if (body.ContainsKey("safeRoY")) Config.safeRoY = GetDouble(body, "safeRoY", Config.safeRoY);
                         if (body.ContainsKey("autoLaunch2DCut")) Config.autoLaunch2DCut = GetBool(body, "autoLaunch2DCut", Config.autoLaunch2DCut);
                         if (body.ContainsKey("autoLaunchDelaySec")) Config.autoLaunchDelaySec = Math.Max(2, Math.Min(60, GetInt(body, "autoLaunchDelaySec", Config.autoLaunchDelaySec)));
+                        if (body.ContainsKey("autoConfirmBreakpointTips")) Config.autoConfirmBreakpointTips = GetBool(body, "autoConfirmBreakpointTips", Config.autoConfirmBreakpointTips);
                         if (body.ContainsKey("cutAheadExePath")) Config.cutAheadExePath = GetStr(body, "cutAheadExePath", Config.cutAheadExePath).Trim();
                         if (body.ContainsKey("useOpcUa")) Config.useOpcUa = GetBool(body, "useOpcUa", Config.useOpcUa);
                         if (body.ContainsKey("opcUaUrl")) Config.opcUaUrl = GetStr(body, "opcUaUrl", Config.opcUaUrl).Trim();

@@ -38,7 +38,7 @@
 
   <!-- MAIN APP -->
   <div id="mainApp" class="app-shell hidden">
-    <!-- TOP STATUS HEADER -->
+    <!-- TOP STATUS HEADER (LOCKED FIXED HEIGHT — ZERO LAYOUT SHIFT!) -->
     <header class="top-bar">
       <div class="top-row">
         <div class="status-group">
@@ -52,37 +52,6 @@
         </div>
       </div>
 
-      <!-- ALARM BANNER -->
-      <div id="alarmBanner" class="alarm-banner hidden">
-        <div class="alarm-banner-text">
-          <strong>🚨 LỖI:</strong> <span id="alarmBannerMsg"></span>
-        </div>
-        <button id="btnBannerClearAlarm" class="btn-clear-alm">Xóa lỗi</button>
-      </div>
-
-      <!-- SAFE MOVE LIVE PROGRESS BANNER -->
-      <div id="safeMoveBanner" class="safe-banner hidden">
-        <div class="safe-banner-text">
-          <strong>🛡 An toàn:</strong> <span id="safeMoveMsg"></span>
-        </div>
-        <button id="btnCancelSafeMove" class="btn-clear-alm">⏹ HỦY</button>
-      </div>
-
-      <!-- 2DCUTAHEAD NOT RUNNING BANNER -->
-      <div id="launch2dBanner" class="launch-banner hidden">
-        <div class="safe-banner-text">
-          <strong>🚀 2DCutAhead2.0 đang tắt</strong> — bấm để mở phần mềm trên PC
-        </div>
-        <button id="btnBannerLaunch2D" class="btn-launch-2d">▶ Mở ngay</button>
-      </div>
-
-      <!-- REAL VERIFIED STAGE RESULT BANNER (Read from 2DCutAhead2.0) -->
-      <div id="verifiedBanner" class="verified-banner hidden" title="Bấm để xem bảng xác nhận từng giai đoạn">
-        <span id="verifiedBannerIcon">✅</span>
-        <span id="verifiedBannerMsg" class="verified-banner-msg"></span>
-        <span class="verified-banner-link">Quy trình &rsaquo;</span>
-      </div>
-
       <!-- COMPACT COORDINATES BAR -->
       <div class="coord-grid">
         <div class="coord-box"><span class="coord-lbl">X</span><span id="valX" class="coord-num">0.000</span></div>
@@ -92,8 +61,8 @@
       </div>
 
       <div class="meta-strip">
-        <span>📄 <strong id="valFile">--</strong></span>
-        <span>⚡ <strong id="valPower">0</strong>%</span>
+        <span class="meta-file">📄 <strong id="valFile">--</strong></span>
+        <span>⚡ <strong id="valPower">0</strong>W</span>
         <span>📏 H:<strong id="valHeight">0.0/0.0</strong></span>
         <span>📊 <strong id="valProgress">0</strong>%</span>
         <span>🏁 <strong id="valFinish">0</strong></span>
@@ -130,12 +99,12 @@
             <button class="pk pk-fn" id="btnFnHold">Fn<small>GIỮ PHÍM</small></button>
           </div>
 
-          <!-- Row 4-6: Physical Remote Jog + Z + CAP Calib on RIGHT (matching physical remote!) -->
+          <!-- Row 4-6: Physical Remote Jog + Z + Fast/Step (CAP Calib moved safely to Quick Actions!) -->
           <div class="pendant-row4 jog-section">
             <button class="pk pk-release" id="btnReleaseAll">🔓<small>Nhả phím</small></button>
             <button class="pk pk-blue" data-hold="21">▲<small>Y+</small></button>
             <button class="pk pk-z" data-hold="22">Z↑<small>Nâng</small></button>
-            <button class="pk pk-slate" data-tap="18">🎯 Cân chỉnh<small>CAP Calib</small></button>
+            <div class="pk-spacer"></div>
 
             <button class="pk pk-blue" data-hold="24">◀<small>X-</small></button>
             <button class="pk pk-cyan fn-required" data-tap="25" data-need-fn="1">⌖ Về gốc<small>Zero (Fn)</small></button>
@@ -149,16 +118,20 @@
           </div>
         </div>
 
-        <!-- Quick Actions Box -->
+        <!-- Scrollable Quick Actions Box (ONLY this section scrolls; main pendant above is locked!) -->
         <div class="card quick-cnc-strip">
           <div class="card-title">Thao tác nhanh</div>
           <div class="quick-cnc-grid2">
-            <button class="btn btn-secondary btn-sm" data-open-modal="modalSafePos">🛡 Về Điểm An Toàn<br><small>Đủ 4 góc bàn cắt</small></button>
-            <button class="btn btn-secondary btn-sm" data-open-modal="modalEdge">📐 Chế độ Tìm cạnh<br><small>Auto / Tay / Tròn</small></button>
+            <button class="btn btn-secondary btn-sm quick-action-btn" data-open-modal="modalEdge">📐 Tìm cạnh<br><small>Auto / Tay / Tròn</small></button>
+            <button class="btn btn-calib-quick btn-sm quick-action-btn" id="btnQuickCalib" data-tap="18" data-confirm="calib">🎯 Cân chỉnh<br><small>CAP Calib</small></button>
           </div>
+          <button class="btn btn-secondary btn-sm btn-block quick-action-wide" data-open-modal="modalSafePos">
+            <span>🛡 Về Điểm An Toàn</span>
+            <small>Đủ 4 góc bàn cắt (Trên/Dưới • Trái/Phải)</small>
+          </button>
           <button class="btn btn-ro-main btn-block" data-open-modal="modalReturnOriginRo">
             <span>🏠 Về Gốc RO &amp; Return Origin</span>
-            <small id="lblQuickRoCoords">Về RO (269.5, 286.2) → Tự động Return Origin</small>
+            <small id="lblQuickRoCoords">Về RO (269.54, 286.21) → Tự động Return Origin</small>
           </button>
         </div>
       </section>
@@ -359,6 +332,10 @@
             <input id="cfgConfirmStart" type="checkbox" checked />
           </label>
           <label class="switch-row">
+            <span>✅ Tự bấm "Yes" khi 2DCutAhead hiện bảng BreakPoint (Tips)</span>
+            <input id="cfgAutoConfirmBpTips" type="checkbox" checked />
+          </label>
+          <label class="switch-row">
             <span>🚀 Tự động mở 2DCutAhead2.0 khi PC khởi động Server</span>
             <input id="cfgAutoLaunch2DCut" type="checkbox" checked />
           </label>
@@ -452,7 +429,7 @@
         <div class="card">
           <div class="card-title">Cập nhật App Android từ GitHub</div>
           <div class="info-note">
-            App: <strong id="lblAppVersion">v1.8.3</strong>
+            App: <strong id="lblAppVersion">v1.9.0</strong>
             <span id="lblPlatformTag" class="badge">Web</span>
             • PC Server: <strong id="lblServerVersion">--</strong>
           </div>
@@ -470,6 +447,41 @@
         </div>
       </section>
     </main>
+
+    <!-- FLOATING ZERO-SHIFT OVERLAY BANNERS (NEVER shift control panel buttons!) -->
+    <div id="floatingBanners" class="floating-banners">
+      <!-- ALARM BANNER -->
+      <div id="alarmBanner" class="alarm-banner hidden">
+        <div class="alarm-banner-text">
+          <strong>🚨 LỖI:</strong> <span id="alarmBannerMsg"></span>
+        </div>
+        <button id="btnBannerClearAlarm" class="btn-clear-alm">Xóa lỗi</button>
+      </div>
+
+      <!-- SAFE MOVE LIVE PROGRESS BANNER -->
+      <div id="safeMoveBanner" class="safe-banner hidden">
+        <div class="safe-banner-text">
+          <strong>🛡 An toàn:</strong> <span id="safeMoveMsg"></span>
+        </div>
+        <button id="btnCancelSafeMove" class="btn-clear-alm">⏹ HỦY</button>
+      </div>
+
+      <!-- 2DCUTAHEAD NOT RUNNING BANNER -->
+      <div id="launch2dBanner" class="launch-banner hidden">
+        <div class="safe-banner-text">
+          <strong>🚀 2DCutAhead2.0 đang tắt</strong> — bấm để mở phần mềm trên PC
+        </div>
+        <button id="btnBannerLaunch2D" class="btn-launch-2d">▶ Mở ngay</button>
+      </div>
+
+      <!-- REAL VERIFIED STAGE RESULT BANNER (Read from 2DCutAhead2.0) -->
+      <div id="verifiedBanner" class="verified-banner hidden" title="Bấm để xem bảng xác nhận từng giai đoạn">
+        <span id="verifiedBannerIcon">✅</span>
+        <span id="verifiedBannerMsg" class="verified-banner-msg"></span>
+        <span class="verified-banner-link">Quy trình &rsaquo;</span>
+        <button type="button" id="btnDismissVerified" class="btn-banner-close" title="Ẩn thông báo">✕</button>
+      </div>
+    </div>
 
     <!-- BOTTOM NAVIGATION -->
     <nav class="bottom-nav">
@@ -790,7 +802,7 @@
           <button type="button" class="btn btn-secondary btn-sm" data-edge="axis_x">↔ Theo Trục X</button>
           <button type="button" class="btn btn-secondary btn-sm" data-edge="axis_y">↕ Theo Trục Y</button>
         </div>
-        <div class="card-title" style="margin-bottom:5px;">3. Di chuyển đầu cắt tới điểm P1 / P2 (nhấn giữ)</div>
+        <div class="card-title" style="margin-bottom:5px;">3. Di chuyển đầu cắt tới điểm P1 / P2 (giữ 📏 Bước để nhích 0.5mm)</div>
         <div class="edge-jog-grid">
           <div class="ej-sp"></div>
           <button type="button" class="pk pk-blue ej-btn" data-edge-jog="yp">▲<small>Y+</small></button>
@@ -798,7 +810,7 @@
           <button type="button" class="pk pk-z ej-btn" data-edge-jog="zp">Z↑</button>
 
           <button type="button" class="pk pk-blue ej-btn" data-edge-jog="xm">◀<small>X-</small></button>
-          <button type="button" class="pk pk-yellow ej-btn" data-edge="jog_fast">🏃<small>Nhanh</small></button>
+          <button type="button" class="pk pk-slate ej-btn ej-step-btn" id="btnEdgeHoldStep" data-mod-hold="31">📏 Bước<small>GIỮ PHÍM</small></button>
           <button type="button" class="pk pk-blue ej-btn" data-edge-jog="xp">▶<small>X+</small></button>
           <button type="button" class="pk pk-z ej-btn" data-edge-jog="zm">Z↓</button>
 

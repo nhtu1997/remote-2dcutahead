@@ -79,6 +79,11 @@ namespace CncRemoteServer
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
         private const uint WM_CLOSE = 0x0010;
+        private const uint BM_CLICK = 0x00F5;
+
+        // Cooldown tracker so background BreakPoint Tips watcher never spams an unclosable handle
+        private static IntPtr _bgTipsFailHwnd = IntPtr.Zero;
+        private static int _bgTipsFailCount = 0;
 
         [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, StringBuilder lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
@@ -252,7 +257,7 @@ namespace CncRemoteServer
             }
         }
 
-        // Press-and-hold for Fast (27) and Step (31) — works even mid-Jog!
+        // Press-and-hold for Fast (27) and Step (31) — works mid-Jog AND while non-modal Manual FindEdge is open!
         public static Dictionary<string, object> SetModifierHold(int keyIndex, bool pressed)
         {
             if (keyIndex != 27 && keyIndex != 31)
@@ -262,13 +267,19 @@ namespace CncRemoteServer
             {
                 try
                 {
+                    int pid = Get2DCutPid();
+                    IntPtr openEdgeDlg = (_cachedEdgeDlgHwnd != IntPtr.Zero && NativeWin.IsWindow(_cachedEdgeDlgHwnd) && IsWindowVisible(_cachedEdgeDlgHwnd))
+                        ? _cachedEdgeDlgHwnd
+                        : FindWin32WindowByTitleInPid(pid, "Edge Detection");
+
                     Rectangle winRect;
                     if (!FastFocus2DCut(out winRect)) return Fail("Không tìm thấy cửa sổ 2DCutAhead2.0");
 
                     int resumeHoldKey = _activeHoldKey;
-                    if (resumeHoldKey >= 0)
+                    if (resumeHoldKey >= 0 || _modalEdgeJogHeld)
                     {
                         NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+                        _modalEdgeJogHeld = false;
                         Thread.Sleep(4);
                     }
 
@@ -278,8 +289,13 @@ namespace CncRemoteServer
                     if (keyIndex == 31) _stepHeldByApp = pressed;
                     if (_fastHeldByApp || _stepHeldByApp) _lastModPingUtc = DateTime.UtcNow;
 
+                    // Keep non-modal Edge Detection (Manual FindEdge) focused if it was open so native Step (bHMIInchMode) applies immediately!
+                    if (openEdgeDlg != IntPtr.Zero && NativeWin.IsWindow(openEdgeDlg) && IsWindowVisible(openEdgeDlg))
+                    {
+                        FocusWin32Window(openEdgeDlg);
+                    }
                     // Seamlessly resume active Jog hold if user toggled Fast/Step mid-Jog!
-                    if (resumeHoldKey >= 0)
+                    else if (resumeHoldKey >= 0)
                     {
                         PanelOffset jpo;
                         if (KeyPanelMap.TryGetValue(resumeHoldKey, out jpo))
@@ -750,6 +766,8 @@ namespace CncRemoteServer
                     else ClickAtReal(dr.Left + 519, dr.Top + 480);
                 }
                 Console.WriteLine("[EDGE] Clicked Stop inside Edge Detection (" + kind + ")");
+                // Give kernel ~180ms to exit Auto mode cleanly and prevent transient #9011 EMC_AXIS_ABORT errors
+                Thread.Sleep(180);
             }
         }
 
@@ -2402,6 +2420,7 @@ namespace CncRemoteServer
                     ? "⭕ Đang dò 3 điểm định tâm tròn (Disc Centering)..."
                     : "📐 Đang tìm cạnh tự động 3 điểm (FindEdge)...", false);
 
+                DateTime angleCalcSeenUtc = DateTime.MinValue;
                 Stopwatch sw = Stopwatch.StartNew();
                 while (sw.ElapsedMilliseconds < 65000)
                 {
@@ -2430,12 +2449,27 @@ namespace CncRemoteServer
                     if (sw.ElapsedMilliseconds > 1500)
                     {
                         string tail = ReadLogTailSince(aheadLogPath, logPos0);
-                        bool finished =
-                            tail.IndexOf("Cmd:cmdFinished", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            tail.IndexOf("edge finding calculation is over", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                            tail.IndexOf("The angles calculated by edge seeking", StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool hasCmdFinished = tail.IndexOf("Cmd:cmdFinished", StringComparison.OrdinalIgnoreCase) >= 0;
+                        bool hasAngleText =
+                            tail.IndexOf("The angles calculated by edge seeking", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            tail.IndexOf("edge finding calculation is over", StringComparison.OrdinalIgnoreCase) >= 0;
 
-                        if (finished)
+                        // Proven from AheadLog (11:47:18.505 vs 11:47:20.127): 2DCutAhead logs "The angles calculated..."
+                        // ~1.62s BEFORE lifting Z & emitting Cmd:cmdFinished (Save button is disabled until Cmd:cmdFinished!).
+                        if (hasAngleText && angleCalcSeenUtc == DateTime.MinValue)
+                        {
+                            angleCalcSeenUtc = DateTime.UtcNow;
+                            Console.WriteLine("[EDGE] Angle calculated -> waiting for Cmd:cmdFinished before clicking Save...");
+                            SetSafeMoveStatus(isDisc
+                                ? "⭕ Đã tính tâm tròn — đang đợi đầu cắt nâng lên để tự bấm Save..."
+                                : "📐 Đã tính góc cạnh — đang đợi đầu cắt nâng lên để tự bấm Save...", false);
+                        }
+
+                        bool readyAfterAngleFallback = (angleCalcSeenUtc != DateTime.MinValue) &&
+                            ((DateTime.UtcNow - angleCalcSeenUtc).TotalMilliseconds >= 3500 ||
+                             (t != null && t.state == 4 && (DateTime.UtcNow - angleCalcSeenUtc).TotalMilliseconds >= 1650));
+
+                        if (hasCmdFinished || readyAfterAngleFallback)
                         {
                             // Extract detected angle if available in AheadLog
                             string angleNote = "";
@@ -2447,32 +2481,45 @@ namespace CncRemoteServer
                                 if (seg.Length > 0 && seg.Length < 45) angleNote = " (" + seg + ")";
                             }
 
-                            Thread.Sleep(350);
+                            // Wait 450ms after Cmd:cmdFinished (and wait if Modbus still reports Running state=2) so Save button is 100% enabled!
+                            Thread.Sleep(450);
+                            Stopwatch stWait = Stopwatch.StartNew();
+                            while (stWait.ElapsedMilliseconds < 1200)
+                            {
+                                TelemetrySnapshot tn = (getTelemetry != null) ? getTelemetry() : null;
+                                if (tn == null || tn.state != 2) break;
+                                Thread.Sleep(80);
+                            }
+
                             bool savedClosed = false;
                             lock (UiLock)
                             {
-                                IntPtr saveHwnd = FindWin32WindowByTitleInPid(pid, "Edge Detection");
-                                if (saveHwnd == IntPtr.Zero)
+                                for (int attempt = 0; attempt < 3 && !savedClosed; attempt++)
                                 {
-                                    savedClosed = true;
-                                }
-                                else
-                                {
+                                    IntPtr saveHwnd = FindWin32WindowByTitleInPid(pid, "Edge Detection");
+                                    if (saveHwnd == IntPtr.Zero)
+                                    {
+                                        savedClosed = true;
+                                        break;
+                                    }
                                     FocusWin32Window(saveHwnd);
+                                    Thread.Sleep(40);
                                     NativeWin.RECT dr;
                                     if (NativeWin.GetWindowRect(saveHwnd, out dr))
                                         ClickAtReal(dr.Left + 479, dr.Top + 563);
-                                    Console.WriteLine("[EDGE] Auto-clicked Save @(479,563) after edge detection finished!");
+                                    Console.WriteLine("[EDGE] Auto-clicked Save @(479,563) attempt #" + (attempt + 1) + " (cmdFinished=" + hasCmdFinished + ")");
+
                                     Stopwatch svSw = Stopwatch.StartNew();
-                                    while (svSw.ElapsedMilliseconds < 1200)
+                                    while (svSw.ElapsedMilliseconds < 700)
                                     {
-                                        Thread.Sleep(50);
+                                        Thread.Sleep(45);
                                         if (FindWin32WindowByTitleInPid(pid, "Edge Detection") == IntPtr.Zero)
                                         {
                                             savedClosed = true;
                                             break;
                                         }
                                     }
+                                    if (!savedClosed && attempt < 2) Thread.Sleep(150);
                                 }
                                 _cachedEdgeDlgHwnd = IntPtr.Zero;
                                 _cachedEdgeDlgKind = "";
@@ -2715,6 +2762,163 @@ namespace CncRemoteServer
             return ConfirmBreakpointTipsIfPresentUnsafe(timeoutMs, "", 0);
         }
 
+        // Rock-solid 3-stage Win32 "Yes" clicker for BreakPoint Tips dialog:
+        // 1) Direct BM_CLICK to Yes/IDYES HWND -> 2) Hardware ClickAtReal -> 3) Confirming Enter key
+        private static bool ClickTipsYesUnsafe(IntPtr tipsHwnd, int pid, string tag)
+        {
+            if (tipsHwnd == IntPtr.Zero || !NativeWin.IsWindow(tipsHwnd)) return false;
+
+            FocusWin32Window(tipsHwnd);
+            Thread.Sleep(30);
+
+            Point yesPt = Point.Empty;
+            IntPtr hYes = FindWin32ChildButtonHwnd(tipsHwnd, "Yes", out yesPt);
+            if (hYes == IntPtr.Zero)
+            {
+                hYes = GetDlgItem(tipsHwnd, 6); // IDYES = 6
+                if (hYes != IntPtr.Zero)
+                {
+                    NativeWin.RECT br;
+                    if (NativeWin.GetWindowRect(hYes, out br) && (br.Right - br.Left) > 10)
+                        yesPt = new Point((br.Left + br.Right) / 2, (br.Top + br.Bottom) / 2);
+                }
+            }
+
+            // Stage 1: Direct BM_CLICK message to Yes button HWND (instant, works even if cursor is elsewhere!)
+            if (hYes != IntPtr.Zero)
+            {
+                try
+                {
+                    UIntPtr bmRes;
+                    SendMessageTimeout(hYes, BM_CLICK, IntPtr.Zero, IntPtr.Zero, SMTO_ABORTIFHUNG, 200, out bmRes);
+                    Console.WriteLine("[" + tag + "] Sent BM_CLICK to BreakPoint Tips Yes button");
+                }
+                catch { }
+
+                Stopwatch s1 = Stopwatch.StartNew();
+                while (s1.ElapsedMilliseconds < 160)
+                {
+                    Thread.Sleep(30);
+                    if (FindWin32WindowByTitleInPid(pid, "Tips") == IntPtr.Zero) return true;
+                }
+            }
+
+            // Stage 2: Hardware MOUSEEVENTF_MOVE | ABSOLUTE click on Yes button center (or verified 63% width, -26px bottom fallback)
+            IntPtr still = FindWin32WindowByTitleInPid(pid, "Tips");
+            if (still == IntPtr.Zero) return true;
+
+            FocusWin32Window(still);
+            Thread.Sleep(25);
+            if (yesPt != Point.Empty && yesPt.X > 0 && yesPt.Y > 0)
+            {
+                ClickAtReal(yesPt.X, yesPt.Y);
+                Console.WriteLine("[" + tag + "] Hardware-clicked BreakPoint Tips Yes @(" + yesPt.X + "," + yesPt.Y + ")");
+            }
+            else
+            {
+                NativeWin.RECT tr;
+                if (NativeWin.GetWindowRect(still, out tr) && (tr.Right - tr.Left) > 100 && (tr.Bottom - tr.Top) > 80)
+                {
+                    int w = tr.Right - tr.Left;
+                    int fx = tr.Left + (int)(w * 0.63);
+                    int fy = tr.Bottom - 26;
+                    ClickAtReal(fx, fy);
+                    Console.WriteLine("[" + tag + "] Hardware-clicked BreakPoint Tips fallback Yes @(" + fx + "," + fy + ")");
+                }
+            }
+
+            Stopwatch s2 = Stopwatch.StartNew();
+            while (s2.ElapsedMilliseconds < 260)
+            {
+                Thread.Sleep(35);
+                if (FindWin32WindowByTitleInPid(pid, "Tips") == IntPtr.Zero) return true;
+            }
+
+            // Stage 3: Confirming Enter key (Yes is default focused button on BreakPoint Tips!)
+            still = FindWin32WindowByTitleInPid(pid, "Tips");
+            if (still == IntPtr.Zero) return true;
+            FocusWin32Window(still);
+            PressKey(0x0D);
+            Console.WriteLine("[" + tag + "] Sent confirming Enter to close BreakPoint Tips");
+
+            Stopwatch s3 = Stopwatch.StartNew();
+            while (s3.ElapsedMilliseconds < 280)
+            {
+                Thread.Sleep(35);
+                if (FindWin32WindowByTitleInPid(pid, "Tips") == IntPtr.Zero) return true;
+            }
+            return FindWin32WindowByTitleInPid(pid, "Tips") == IntPtr.Zero;
+        }
+
+        // Always-on background watcher (~0.1ms poll when idle, zero lock contention during Jog!)
+        // Automatically confirms ONLY genuine BreakPoint "Current breakpoint info will be delete... [Yes][No]" Tips dialogs!
+        public static bool TryAutoConfirmBreakpointTipsBackground()
+        {
+            if (_activeHoldKey >= 0 || _modalEdgeJogHeld) return false;
+            int pid = Get2DCutPid();
+            if (pid <= 0) return false;
+
+            IntPtr probe = FindWin32WindowByTitleInPid(pid, "Tips");
+            if (probe == IntPtr.Zero)
+            {
+                if (_bgTipsFailHwnd != IntPtr.Zero) { _bgTipsFailHwnd = IntPtr.Zero; _bgTipsFailCount = 0; }
+                return false;
+            }
+            if (probe == _bgTipsFailHwnd && _bgTipsFailCount >= 3) return false;
+
+            bool lockTaken = false;
+            try
+            {
+                Monitor.TryEnter(UiLock, 120, ref lockTaken);
+                if (!lockTaken) return false;
+                if (_activeHoldKey >= 0 || _modalEdgeJogHeld) return false;
+
+                IntPtr tipsHwnd = FindWin32WindowByTitleInPid(pid, "Tips");
+                if (tipsHwnd == IntPtr.Zero) return false;
+
+                string txt = ReadAllDialogTextsCombined(tipsHwnd);
+                string flatTxt = txt.Replace("\r", " ").Replace("\n", " ").Trim();
+
+                // STRICT safety reject list: NEVER auto-click Save/Exit/Alarm/Error/Delete-file prompts!
+                if (flatTxt.IndexOf("save", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    flatTxt.IndexOf("alarm", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    flatTxt.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    flatTxt.IndexOf("exit", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    flatTxt.IndexOf("quit", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    flatTxt.IndexOf("close", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return false;
+                }
+
+                // STRICT positive BreakPoint whitelist required for background auto-Yes
+                bool hasBpKeyword =
+                    (flatTxt.IndexOf("breakpoint", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                     (flatTxt.IndexOf("continue operating", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                      flatTxt.IndexOf("will be delete", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                      flatTxt.IndexOf("confirm to continue", StringComparison.OrdinalIgnoreCase) >= 0)) ||
+                    flatTxt.IndexOf("断点", StringComparison.OrdinalIgnoreCase) >= 0;
+
+                if (!hasBpKeyword) return false;
+
+                Console.WriteLine("[TIPS-BG] Detected BreakPoint Tips in background -> auto-confirming Yes: " + flatTxt);
+                bool closed = ClickTipsYesUnsafe(tipsHwnd, pid, "TIPS-BG");
+                if (closed)
+                {
+                    _bgTipsFailHwnd = IntPtr.Zero;
+                    _bgTipsFailCount = 0;
+                    return true;
+                }
+                if (_bgTipsFailHwnd == tipsHwnd) _bgTipsFailCount++;
+                else { _bgTipsFailHwnd = tipsHwnd; _bgTipsFailCount = 1; }
+                return false;
+            }
+            catch { return false; }
+            finally
+            {
+                if (lockTaken) Monitor.Exit(UiLock);
+            }
+        }
+
         // Fast 0.1ms Win32 detector: reliably auto-clicks "Yes" on BreakPoint clear Tips dialog after Start / Edge Detection / Frame / DryRun!
         private static bool ConfirmBreakpointTipsIfPresentUnsafe(int timeoutMs, string aheadLogPath, long logPos0)
         {
@@ -2784,53 +2988,7 @@ namespace CncRemoteServer
                 return false;
             }
 
-            FocusWin32Window(tipsHwnd);
-            Thread.Sleep(35);
-
-            if (hasYes)
-            {
-                FastClickAt(yesPt.X, yesPt.Y);
-                Console.WriteLine("[TIPS] Auto-confirmed BreakPoint Tips -> clicked Win32 Yes @(" + yesPt.X + "," + yesPt.Y + ")");
-            }
-            else
-            {
-                IntPtr hYes = GetDlgItem(tipsHwnd, 6); // IDYES = 6
-                NativeWin.RECT br;
-                if (hYes != IntPtr.Zero && NativeWin.GetWindowRect(hYes, out br) && (br.Right - br.Left) > 10)
-                {
-                    FastClickAt((br.Left + br.Right) / 2, (br.Top + br.Bottom) / 2);
-                    Console.WriteLine("[TIPS] Auto-confirmed BreakPoint Tips -> clicked IDYES (6)");
-                }
-                else
-                {
-                    // Verified on real 2DCutAhead Tips screenshot: Yes sits at ~63% width, ~26px above bottom!
-                    NativeWin.RECT tr;
-                    if (NativeWin.GetWindowRect(tipsHwnd, out tr) && (tr.Right - tr.Left) > 100 && (tr.Bottom - tr.Top) > 80)
-                    {
-                        int w = tr.Right - tr.Left;
-                        FastClickAt(tr.Left + (int)(w * 0.63), tr.Bottom - 26);
-                        Console.WriteLine("[TIPS] Auto-confirmed BreakPoint Tips -> fallback Yes click");
-                    }
-                }
-            }
-
-            // Verify Tips dialog closed; if still open after 220ms, press Enter (Yes is focused default button!)
-            Stopwatch clSw = Stopwatch.StartNew();
-            bool retriedEnter = false;
-            while (clSw.ElapsedMilliseconds < 650)
-            {
-                Thread.Sleep(40);
-                IntPtr still = FindWin32WindowByTitleInPid(pid, "Tips");
-                if (still == IntPtr.Zero) return true;
-                if (!retriedEnter && clSw.ElapsedMilliseconds >= 220)
-                {
-                    retriedEnter = true;
-                    FocusWin32Window(still);
-                    PressKey(0x0D);
-                    Console.WriteLine("[TIPS] Sent confirming Enter to close BreakPoint Tips");
-                }
-            }
-            return FindWin32WindowByTitleInPid(pid, "Tips") == IntPtr.Zero;
+            return ClickTipsYesUnsafe(tipsHwnd, pid, "TIPS");
         }
 
         private static Dictionary<string, object> DoNewDrawing()
@@ -3452,10 +3610,18 @@ namespace CncRemoteServer
                 }
                 else if (mode == "manual")
                 {
+                    // Ensure Fast mode (27) is OFF so normal unheld Jog moves at normal speed (and hold Step uses native Step 0.50mm!)
+                    try
+                    {
+                        SetCheckboxDirectUnsafe(r, 27, false);
+                        _fastHeldByApp = false;
+                        FocusWin32Window(openedHwnd);
+                    }
+                    catch { }
                     _cachedEdgeDlgHwnd = openedHwnd;
                     _cachedEdgeDlgKind = "manual";
                     _cachedEdgeBtnCenters.Clear();
-                    return Ok("Đã mở hộp thoại Manual FindEdge — sẵn sàng di chuyển Jog & lấy P1/P2!");
+                    return Ok("Đã mở hộp thoại Manual FindEdge — giữ Bước để nhích từng bước 0.5mm, thả Bước để chạy tốc độ thường!");
                 }
                 else
                 {
