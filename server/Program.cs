@@ -172,7 +172,7 @@ namespace CncRemoteServer
 
     class Program
     {
-        public const string SERVER_VERSION = "1.8.1";
+        public const string SERVER_VERSION = "1.8.2";
 
         // Real-time AheadLog watcher flag: distinguishes true Pause vs Stopped/Editable BreakPoint (both report Modbus state=5!)
         static volatile bool _isStoppedEditable = true;

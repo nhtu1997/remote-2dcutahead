@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "1.8.1";
+  const APP_VERSION = "1.8.2";
   const DEFAULT_PIN = "130397";
   const isAndroid = typeof window.AndroidBridge !== "undefined";
 
@@ -400,6 +400,12 @@
     if (data.safePoints) {
       state.safePoints = data.safePoints;
       renderSafePointLabels();
+    }
+    if (data.version && $("lblServerVersion")) {
+      $("lblServerVersion").textContent = "v" + data.version;
+      if ($("serverVersionWarn")) {
+        $("serverVersionWarn").classList.toggle("hidden", String(data.version) === APP_VERSION);
+      }
     }
     if (data.safeMove) {
       renderSafeMoveBanner(data.safeMove);

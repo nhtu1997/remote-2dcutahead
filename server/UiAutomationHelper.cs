@@ -21,6 +21,7 @@ namespace CncRemoteServer
         private static IntPtr _cachedCadHwnd = IntPtr.Zero;
         private static IntPtr _cachedEdgeDlgHwnd = IntPtr.Zero;
         private static Rectangle _cachedEdgeDlgRect = Rectangle.Empty;
+        private static string _cachedEdgeDlgKind = "";
         private static readonly Dictionary<string, Point> _cachedEdgeBtnCenters = new Dictionary<string, Point>();
 
         // Active mouse-hold state for Jog / Back / Forward / Modal Edge Jog
@@ -74,6 +75,10 @@ namespace CncRemoteServer
         [DllImport("user32.dll")]
         private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
         private const int GWL_STYLE = -16;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+        private const uint WM_CLOSE = 0x0010;
 
         [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, StringBuilder lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
@@ -450,14 +455,19 @@ namespace CncRemoteServer
                     }
 
                     string uiaName = null;
+                    string altUnicodeName = null;
                     int fbDx = 0, fbDy = 0;
                     string d = (dir ?? "").Trim().ToLowerInvariant();
-                    if (d == "yp") { uiaName = "Y+"; fbDx = 115; fbDy = 225; }
-                    else if (d == "ym") { uiaName = "Y-"; fbDx = 115; fbDy = 328; }
-                    else if (d == "xm") { uiaName = "X-"; fbDx = 60; fbDy = 275; }
-                    else if (d == "xp") { uiaName = "X+"; fbDx = 168; fbDy = 275; }
-                    else if (d == "zp") { uiaName = "Z+"; fbDx = 218; fbDy = 225; }
-                    else if (d == "zm") { uiaName = "Z-"; fbDx = 218; fbDy = 328; }
+                    // 1:1 pixel-verified dead-center coordinates on Manual FindEdge (618x610, grid_image6.png):
+                    // Y+:(88,232)  Z+:(185,232)
+                    // X-:(39,281)  Run:(88,281)  X+:(137,281)
+                    // Y-:(88,330)  Z-:(185,330)
+                    if (d == "yp") { uiaName = "Y+"; fbDx = 88; fbDy = 232; }
+                    else if (d == "ym") { uiaName = "Y-"; altUnicodeName = "Y\u2212"; fbDx = 88; fbDy = 330; }
+                    else if (d == "xm") { uiaName = "X-"; altUnicodeName = "X\u2212"; fbDx = 39; fbDy = 281; }
+                    else if (d == "xp") { uiaName = "X+"; fbDx = 137; fbDy = 281; }
+                    else if (d == "zp") { uiaName = "Z+"; fbDx = 185; fbDy = 232; }
+                    else if (d == "zm") { uiaName = "Z-"; altUnicodeName = "Z\u2212"; fbDx = 185; fbDy = 330; }
                     else return Fail("Hướng Jog không hợp lệ: " + dir);
 
                     // 0.1ms cached HWND check — zero UIA tree scans!
@@ -467,9 +477,16 @@ namespace CncRemoteServer
                         dlgHwnd = FindWin32WindowByTitleInPid(Get2DCutPid(), "Edge Detection");
                         _cachedEdgeDlgHwnd = dlgHwnd;
                         _cachedEdgeDlgRect = Rectangle.Empty;
+                        _cachedEdgeDlgKind = (dlgHwnd != IntPtr.Zero) ? DetectEdgeDialogKind(dlgHwnd) : "";
                         _cachedEdgeBtnCenters.Clear();
                     }
-                    if (dlgHwnd == IntPtr.Zero) return Fail("Hộp thoại Manual FindEdge chưa mở!");
+                    if (dlgHwnd == IntPtr.Zero) return Fail("Hộp thoại Manual FindEdge chưa mở — hãy bấm '1. Mở hộp thoại Manual FindEdge' trước!");
+                    if (_cachedEdgeDlgKind != "manual")
+                    {
+                        _cachedEdgeDlgKind = DetectEdgeDialogKind(dlgHwnd);
+                        if (_cachedEdgeDlgKind != "manual")
+                            return Fail("Đang mở bảng Tìm cạnh khác (không phải Manual FindEdge) — hãy bấm '1. Mở hộp thoại Manual FindEdge' trước!");
+                    }
 
                     // Only bring to front when not already foreground (saves 80ms on every press!)
                     if (NativeWin.GetForegroundWindow() != dlgHwnd)
@@ -497,7 +514,18 @@ namespace CncRemoteServer
                     Point pt;
                     if (!_cachedEdgeBtnCenters.TryGetValue(d, out pt))
                     {
-                        if (!FindWin32ChildButtonCenter(dlgHwnd, uiaName, out pt))
+                        Point foundPt;
+                        bool matched = FindWin32ChildButtonCenter(dlgHwnd, uiaName, out foundPt);
+                        if (!matched && !string.IsNullOrEmpty(altUnicodeName))
+                            matched = FindWin32ChildButtonCenter(dlgHwnd, altUnicodeName, out foundPt);
+
+                        // Bounds-check: Jog pad sits strictly inside x:[Left+10..Left+225], y:[Top+195..Top+370]
+                        if (matched && foundPt.X >= dr.Left + 10 && foundPt.X <= dr.Left + 225 &&
+                            foundPt.Y >= dr.Top + 195 && foundPt.Y <= dr.Top + 370)
+                        {
+                            pt = foundPt;
+                        }
+                        else
                         {
                             pt = new Point(dr.Left + fbDx, dr.Top + fbDy);
                         }
@@ -721,16 +749,24 @@ namespace CncRemoteServer
 
         private static void StopEdgeDialogUnsafe()
         {
-            AutomationElement dlg = WaitForWindow("Edge Detection", 250);
-            if (dlg != null)
+            IntPtr edgeHwnd = FindWin32WindowByTitleInPid(Get2DCutPid(), "Edge Detection");
+            if (edgeHwnd != IntPtr.Zero)
             {
-                FocusAutomationWindow(dlg);
-                AutomationElement btn = FindByExactName(dlg, "Stop");
-                if (btn != null) ClickElement(btn);
+                FocusWin32Window(edgeHwnd);
+                Point stopPt;
+                if (FindWin32ChildButtonCenter(edgeHwnd, "Stop", out stopPt))
+                {
+                    FastClickAt(stopPt.X, stopPt.Y);
+                }
                 else
                 {
-                    System.Windows.Rect dr = dlg.Current.BoundingRectangle;
-                    if (dr.Width > 200) ClickAt((int)dr.Left + 492, (int)dr.Top + 485);
+                    string kind = DetectEdgeDialogKind(edgeHwnd);
+                    NativeWin.RECT dr;
+                    if (NativeWin.GetWindowRect(edgeHwnd, out dr) && (dr.Right - dr.Left) > 200)
+                    {
+                        if (kind == "disc") FastClickAt(dr.Left + 231, dr.Top + 444);
+                        else FastClickAt(dr.Left + 514, dr.Top + 482);
+                    }
                 }
                 Console.WriteLine("[EDGE] Clicked Stop inside Edge Detection");
             }
@@ -2121,12 +2157,12 @@ namespace CncRemoteServer
                 return;
             }
 
-            // Pure coordinate fallback inside FindEdge dialog (Page 2: top-left under Step 1: sheet size)
+            // Pure coordinate fallback inside FindEdge dialog (verified on grid_image1.png: (29, 162))
             System.Windows.Rect dr = dlg.Current.BoundingRectangle;
             if (dr.Width > 400 && dr.Height > 400)
             {
-                int fx = (int)dr.Left + 24;
-                int fy = (int)dr.Top + 146;
+                int fx = (int)dr.Left + 29;
+                int fy = (int)dr.Top + 162;
                 if (!IsCheckboxAreaChecked(fx, fy))
                 {
                     ClickAt(fx, fy);
@@ -2134,6 +2170,142 @@ namespace CncRemoteServer
                     Console.WriteLine("[EDGE] Auto-checked 'Auto identified sheet size' via fallback coord");
                 }
             }
+        }
+
+        // Fast 0.3ms detector: identifies which of the 3 Edge Detection dialogs is open ("auto", "manual", or "disc")!
+        private static string DetectEdgeDialogKind(IntPtr edgeHwnd)
+        {
+            if (edgeHwnd == IntPtr.Zero) return "";
+            string txt = ReadAllDialogTextsCombined(edgeHwnd);
+            if (txt.IndexOf("Manual FindEdge", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                txt.IndexOf("Manually move", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                txt.IndexOf("Axis to find the edge", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "manual";
+            if (txt.IndexOf("Disc centering", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                txt.IndexOf("Center of the disc", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                txt.IndexOf("1.Detail settings", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "disc";
+            return "auto";
+        }
+
+        // Reliably closes ANY Edge Detection modal (FindEdge, Disc Centering, AND Manual FindEdge which has NO Cancel button!)
+        private static bool CloseEdgeDialogUnsafe(IntPtr edgeHwnd)
+        {
+            int pid = Get2DCutPid();
+            _cachedEdgeDlgHwnd = IntPtr.Zero;
+            _cachedEdgeDlgKind = "";
+            _cachedEdgeBtnCenters.Clear();
+
+            if (edgeHwnd == IntPtr.Zero) edgeHwnd = FindWin32WindowByTitleInPid(pid, "Edge Detection");
+            if (edgeHwnd == IntPtr.Zero) return true;
+
+            string kind = DetectEdgeDialogKind(edgeHwnd);
+            FocusWin32Window(edgeHwnd);
+
+            // Step 1: If dialog has a Cancel button (Auto FindEdge & Disc Centering), click it!
+            // Manual FindEdge has NO Cancel button -> send WM_CLOSE directly!
+            Point cPt;
+            if (kind != "manual" && FindWin32ChildButtonCenter(edgeHwnd, "Cancel", out cPt))
+            {
+                FastClickAt(cPt.X, cPt.Y);
+                Console.WriteLine("[EDGE] Closing " + kind + " via Win32 Cancel @(" + cPt.X + "," + cPt.Y + ")");
+            }
+            else
+            {
+                PostMessage(edgeHwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                Console.WriteLine("[EDGE] Closing " + kind + " via WM_CLOSE");
+            }
+
+            Stopwatch sw = Stopwatch.StartNew();
+            bool triedX = false;
+            while (sw.ElapsedMilliseconds < 1200)
+            {
+                Thread.Sleep(45);
+                IntPtr still = FindWin32WindowByTitleInPid(pid, "Edge Detection");
+                if (still == IntPtr.Zero) return true;
+
+                // Step 2: If WM_CLOSE didn't dismiss within 320ms, click the top-right 'X' titlebar button!
+                if (!triedX && sw.ElapsedMilliseconds >= 320)
+                {
+                    triedX = true;
+                    FocusWin32Window(still);
+                    NativeWin.RECT dr;
+                    if (NativeWin.GetWindowRect(still, out dr) && (dr.Right - dr.Left) > 200)
+                    {
+                        int xx = dr.Right - 22;
+                        int xy = dr.Top + 18;
+                        FastClickAt(xx, xy);
+                        Console.WriteLine("[EDGE] Fallback close via top-right X @(" + xx + "," + xy + ")");
+                    }
+                    else
+                    {
+                        PostMessage(still, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                    }
+                }
+            }
+            return FindWin32WindowByTitleInPid(pid, "Edge Detection") == IntPtr.Zero;
+        }
+
+        // Opens one of the 3 Edge Detection dialogs cleanly from CNC -> Edge Detect dropdown and verifies exact dialog kind!
+        private static IntPtr OpenEdgeDialogModeUnsafe(string mode, out string err)
+        {
+            err = null;
+            int pid = Get2DCutPid();
+            Rectangle r;
+            if (!FastFocus2DCut(out r))
+            {
+                err = "Không tìm thấy cửa sổ 2DCutAhead2.0";
+                return IntPtr.Zero;
+            }
+
+            // Close any existing Edge Detection modal first (handles Manual FindEdge via WM_CLOSE + X!)
+            IntPtr oldHwnd = FindWin32WindowByTitleInPid(pid, "Edge Detection");
+            if (oldHwnd != IntPtr.Zero)
+            {
+                if (!CloseEdgeDialogUnsafe(oldHwnd))
+                {
+                    err = "Không đóng được hộp thoại Edge Detection cũ đang mở trên PC";
+                    return IntPtr.Zero;
+                }
+                Thread.Sleep(120);
+                FastFocus2DCut(out r);
+            }
+
+            string targetName = mode == "auto" ? "FindEdge" :
+                                mode == "manual" ? "Manual FindEdge" :
+                                mode == "disc" ? "Disc Centering" : "Clear EdgeDetect Angle";
+            // Verified exact coordinates from 25_EdgeDetect_UI logs: Auto=180, Manual=210, Disc=239, Clear=268
+            int fallbackY = mode == "auto" ? 180 :
+                            mode == "manual" ? 210 :
+                            mode == "disc" ? 239 : 268;
+
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                SwitchToCncTab(r);
+                // Verified on ribbon_cnc_grid.png & 25_EdgeDetect_UI: Edge Detect dropdown arrow at (395, 124)
+                ClickAt(r.Left + 395, r.Top + 124);
+                Thread.Sleep(240);
+
+                AutomationElement item = FindDesktopByExactName(targetName);
+                if (item == null && mode == "disc") item = FindDesktopByExactName("Disc centering");
+                if (item != null) ClickElement(item);
+                else ClickAt(r.Left + 435, r.Top + fallbackY);
+
+                if (mode == "clear_angle") return new IntPtr(1);
+
+                IntPtr openedHwnd = WaitWin32Window("Edge Detection", 2200, 35);
+                if (openedHwnd != IntPtr.Zero)
+                {
+                    string actualKind = DetectEdgeDialogKind(openedHwnd);
+                    Console.WriteLine("[EDGE] Opened Edge Detection kind=" + actualKind + " (requested=" + mode + ", attempt=" + (attempt + 1) + ")");
+                    if (actualKind == mode) return openedHwnd;
+                    CloseEdgeDialogUnsafe(openedHwnd);
+                    Thread.Sleep(120);
+                }
+            }
+
+            err = "Không mở được đúng hộp thoại " + targetName + " (kiểm tra trạng thái máy/tab CNC trên PC)";
+            return IntPtr.Zero;
         }
 
         private static void RunEdgeAutoWorker(bool isDisc, Func<TelemetrySnapshot> getTelemetry, string aheadLogPath)
@@ -2148,122 +2320,115 @@ namespace CncRemoteServer
 
                 lock (UiLock)
                 {
-                    _cachedEdgeDlgHwnd = IntPtr.Zero;
-                    _cachedEdgeBtnCenters.Clear();
-                    Rectangle r;
-                    if (!FastFocus2DCut(out r))
+                    string modeKey = isDisc ? "disc" : "auto";
+                    string menuName = isDisc ? "Disc Centering" : "FindEdge";
+                    IntPtr edgeHwnd = OpenEdgeDialogModeUnsafe(modeKey, out err);
+
+                    if (edgeHwnd != IntPtr.Zero && _safeMoveCancel)
                     {
-                        err = "Không tìm thấy cửa sổ 2DCutAhead2.0";
+                        err = "Đã hủy trước khi bắt đầu tìm cạnh";
+                        CloseEdgeDialogUnsafe(edgeHwnd);
+                        edgeHwnd = IntPtr.Zero;
                     }
-                    else
+
+                    if (edgeHwnd != IntPtr.Zero)
                     {
-                        // Close any previously open Edge Detection dialog so we always open the exact requested mode cleanly
-                        IntPtr existingHwnd = FindWin32WindowByTitleInPid(pid, "Edge Detection");
-                        if (existingHwnd != IntPtr.Zero)
+                        FocusWin32Window(edgeHwnd);
+                        Thread.Sleep(100);
+
+                        // For Auto FindEdge, verify "Auto identified sheet size" checkbox is checked!
+                        if (!isDisc)
                         {
-                            FocusWin32Window(existingHwnd);
-                            Point cPt;
-                            if (FindWin32ChildButtonCenter(existingHwnd, "Cancel", out cPt)) FastClickAt(cPt.X, cPt.Y);
-                            else PressKey(0x1B);
-                            Thread.Sleep(220);
+                            try
+                            {
+                                AutomationElement dlg = AutomationElement.FromHandle(edgeHwnd);
+                                if (dlg != null) EnsureAutoIdentifiedSheetSizeCheckedUnsafe(dlg);
+                            }
+                            catch { }
                         }
 
-                        SwitchToCncTab(r);
-                        // Verified exact coordinates on ribbon_cnc_grid.png: Edge Detect dropdown arrow at (395, 124)
-                        ClickAt(r.Left + 395, r.Top + 124);
-                        Thread.Sleep(240);
+                        // Pixel-verified Start button centers: Auto FindEdge=(392,482), Disc Centering=(79,444)
+                        int fbStartX = isDisc ? 79 : 392;
+                        int fbStartY = isDisc ? 444 : 482;
 
-                        string menuName = isDisc ? "Disc Centering" : "FindEdge";
-                        int menuFallbackY = isDisc ? 239 : 180;
-                        AutomationElement menuItem = FindDesktopByExactName(menuName);
-                        if (menuItem == null && isDisc) menuItem = FindDesktopByExactName("Disc centering");
-                        if (menuItem != null) ClickElement(menuItem);
-                        else ClickAt(r.Left + 435, r.Top + menuFallbackY);
-
-                        IntPtr edgeHwnd = WaitWin32Window("Edge Detection", 3000, 35);
-                        if (edgeHwnd == IntPtr.Zero)
+                        Point stPt;
+                        string stLbl;
+                        if (FindEdgeStartButtonCenter(edgeHwnd, isDisc, out stPt, out stLbl))
                         {
-                            err = "Không mở được hộp thoại Edge Detection (" + menuName + ")";
-                        }
-                        else if (_safeMoveCancel)
-                        {
-                            err = "Đã hủy trước khi bắt đầu tìm cạnh";
+                            FastClickAt(stPt.X, stPt.Y);
+                            Console.WriteLine("[EDGE] Clicked Start button '" + stLbl + "' @(" + stPt.X + "," + stPt.Y + ")");
                         }
                         else
                         {
-                            FocusWin32Window(edgeHwnd);
-                            Thread.Sleep(120);
-
-                            // Page 2 requirement: for Auto FindEdge, verify "Auto identified sheet size" checkbox is checked!
-                            if (!isDisc)
+                            NativeWin.RECT dr;
+                            if (NativeWin.GetWindowRect(edgeHwnd, out dr))
                             {
-                                try
+                                int fx = dr.Left + fbStartX;
+                                int fy = dr.Top + fbStartY;
+                                FastClickAt(fx, fy);
+                                Console.WriteLine("[EDGE] Clicked verified Start coord (" + modeKey + ") @(" + fx + "," + fy + ")");
+                            }
+                        }
+
+                        // Fast Win32 BreakPoint "Tips -> Yes" confirmation (up to 1.4s, early exit if EdgeDetect starts!)
+                        ConfirmBreakpointTipsIfPresentUnsafe(1400, aheadLogPath, logPos0);
+
+                        // Self-verify from AheadLog: if 2DCutAhead hasn't logged EdgeDetect start within 700ms, retry dead-center Start coord once!
+                        bool sawStartLog = false;
+                        if (!string.IsNullOrEmpty(aheadLogPath))
+                        {
+                            Stopwatch verSw = Stopwatch.StartNew();
+                            while (verSw.ElapsedMilliseconds < 700)
+                            {
+                                string tNow = ReadLogTailSince(aheadLogPath, logPos0);
+                                if (tNow.IndexOf("Start auto EdgeDetect", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    tNow.IndexOf("Send start command to kernel", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    tNow.IndexOf("Cmd:cmdFindEdge", StringComparison.OrdinalIgnoreCase) >= 0)
                                 {
-                                    AutomationElement dlg = AutomationElement.FromHandle(edgeHwnd);
-                                    if (dlg != null) EnsureAutoIdentifiedSheetSizeCheckedUnsafe(dlg);
+                                    sawStartLog = true;
+                                    break;
                                 }
-                                catch { }
+                                Thread.Sleep(50);
                             }
-
-                            // Click the yellow "Start  edge detection" button (skipping RadioButtons & disabled "Save/Locate start point"!)
-                            Point stPt;
-                            string stLbl;
-                            if (FindEdgeStartButtonCenter(edgeHwnd, isDisc, out stPt, out stLbl))
+                            if (!sawStartLog)
                             {
-                                FastClickAt(stPt.X, stPt.Y);
-                                Console.WriteLine("[EDGE] Clicked Start button '" + stLbl + "' @(" + stPt.X + "," + stPt.Y + ")");
-                            }
-                            else
-                            {
-                                NativeWin.RECT dr;
-                                if (NativeWin.GetWindowRect(edgeHwnd, out dr))
+                                IntPtr retryHwnd = FindWin32WindowByTitleInPid(pid, "Edge Detection");
+                                if (retryHwnd != IntPtr.Zero)
                                 {
-                                    int fx = dr.Left + (isDisc ? 98 : 395);
-                                    int fy = dr.Top + (isDisc ? 435 : 472);
-                                    FastClickAt(fx, fy);
-                                    Console.WriteLine("[EDGE] Clicked fallback Start coord @(" + fx + "," + fy + ")");
-                                }
-                            }
-                            // Fast Win32 BreakPoint "Tips -> Yes" confirmation (up to 1.4s, early exit if EdgeDetect starts!)
-                            ConfirmBreakpointTipsIfPresentUnsafe(1400, aheadLogPath, logPos0);
-
-                            // Self-verify: if 2DCutAhead hasn't logged EdgeDetect start within 700ms and dialog is still open, retry dead-center yellow button once!
-                            if (!string.IsNullOrEmpty(aheadLogPath))
-                            {
-                                bool sawStartLog = false;
-                                Stopwatch verSw = Stopwatch.StartNew();
-                                while (verSw.ElapsedMilliseconds < 700)
-                                {
-                                    string tNow = ReadLogTailSince(aheadLogPath, logPos0);
-                                    if (tNow.IndexOf("Start auto EdgeDetect", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                        tNow.IndexOf("Send start command to kernel", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                        tNow.IndexOf("Cmd:cmdFindEdge", StringComparison.OrdinalIgnoreCase) >= 0)
+                                    FocusWin32Window(retryHwnd);
+                                    NativeWin.RECT dr2;
+                                    if (NativeWin.GetWindowRect(retryHwnd, out dr2))
                                     {
-                                        sawStartLog = true;
-                                        break;
-                                    }
-                                    Thread.Sleep(50);
-                                }
-                                if (!sawStartLog)
-                                {
-                                    IntPtr retryHwnd = FindWin32WindowByTitleInPid(pid, "Edge Detection");
-                                    if (retryHwnd != IntPtr.Zero)
-                                    {
-                                        FocusWin32Window(retryHwnd);
-                                        NativeWin.RECT dr2;
-                                        if (NativeWin.GetWindowRect(retryHwnd, out dr2))
+                                        int rx = dr2.Left + fbStartX;
+                                        int ry = dr2.Top + fbStartY;
+                                        FastClickAt(rx, ry);
+                                        Console.WriteLine("[EDGE] Retry click verified Start coord (" + modeKey + ") @(" + rx + "," + ry + ")");
+                                        ConfirmBreakpointTipsIfPresentUnsafe(1000, aheadLogPath, logPos0);
+                                        Thread.Sleep(250);
+                                        string tAfter = ReadLogTailSince(aheadLogPath, logPos0);
+                                        if (tAfter.IndexOf("Start auto EdgeDetect", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                            tAfter.IndexOf("Send start command to kernel", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                            tAfter.IndexOf("Cmd:cmdFindEdge", StringComparison.OrdinalIgnoreCase) >= 0)
                                         {
-                                            int rx = dr2.Left + (isDisc ? 98 : 395);
-                                            int ry = dr2.Top + (isDisc ? 435 : 472);
-                                            FastClickAt(rx, ry);
-                                            Console.WriteLine("[EDGE] Retry click yellow Start button @(" + rx + "," + ry + ")");
-                                            ConfirmBreakpointTipsIfPresentUnsafe(900, aheadLogPath, logPos0);
+                                            sawStartLog = true;
                                         }
                                     }
                                 }
                             }
+                        }
+                        else
+                        {
+                            sawStartLog = true;
+                        }
+
+                        if (!sawStartLog)
+                        {
+                            err = "Đã mở " + menuName + " nhưng 2DCutAhead chưa nhận lệnh Start (kiểm tra báo động/hộp thoại trên PC)!";
+                        }
+                        else
+                        {
                             started = true;
-                            Console.WriteLine("[EDGE] Started " + menuName + " inside Edge Detection dialog");
+                            Console.WriteLine("[EDGE] Verified " + menuName + " started in AheadLog!");
                         }
                     }
                 }
@@ -2344,7 +2509,7 @@ namespace CncRemoteServer
                                     {
                                         NativeWin.RECT dr;
                                         if (NativeWin.GetWindowRect(saveHwnd, out dr))
-                                            FastClickAt(dr.Left + 462, dr.Top + 566);
+                                            FastClickAt(dr.Left + (isDisc ? 478 : 474), dr.Top + 566);
                                     }
                                     Console.WriteLine("[EDGE] Auto-clicked Save after edge detection finished!");
                                     Stopwatch svSw = Stopwatch.StartNew();
@@ -2359,6 +2524,7 @@ namespace CncRemoteServer
                                     }
                                 }
                                 _cachedEdgeDlgHwnd = IntPtr.Zero;
+                                _cachedEdgeDlgKind = "";
                                 _cachedEdgeBtnCenters.Clear();
                             }
                             string doneMsg = (isDisc ? "Định tâm tròn hoàn tất & đã lưu (Save)" : "Tìm cạnh tự động hoàn tất & đã lưu (Save)") + angleNote;
@@ -3309,75 +3475,67 @@ namespace CncRemoteServer
 
             if (mode == "auto" || mode == "manual" || mode == "disc" || mode == "clear_angle")
             {
-                _cachedEdgeDlgHwnd = IntPtr.Zero;
-                _cachedEdgeBtnCenters.Clear();
-
-                // Close any currently open Edge Detection dialog first so mode switches cleanly
-                IntPtr oldHwnd = FindWin32WindowByTitleInPid(pid, "Edge Detection");
-                if (oldHwnd != IntPtr.Zero)
+                string openErr;
+                IntPtr openedHwnd = OpenEdgeDialogModeUnsafe(mode, out openErr);
+                if (openedHwnd == IntPtr.Zero)
                 {
-                    FocusWin32Window(oldHwnd);
-                    Point cPt;
-                    if (FindWin32ChildButtonCenter(oldHwnd, "Cancel", out cPt)) FastClickAt(cPt.X, cPt.Y);
-                    else PressKey(0x1B);
-                    Thread.Sleep(200);
+                    Program.ReportVerifiedStep("edge", "fail", openErr ?? ("Không mở được chế độ Tìm cạnh: " + mode));
+                    return Fail(openErr ?? ("Không mở được chế độ Tìm cạnh: " + mode));
                 }
 
-                SwitchToCncTab(r);
-                // Verified on ribbon_cnc_grid.png: Edge Detect dropdown arrow at (395, 124)
-                ClickAt(r.Left + 395, r.Top + 124);
-                Thread.Sleep(240);
-
-                string targetName = mode == "auto" ? "FindEdge" :
-                                    mode == "manual" ? "Manual FindEdge" :
-                                    mode == "disc" ? "Disc Centering" : "Clear EdgeDetect Angle";
-                // Verified from log 25_EdgeDetect_UI: Auto=180, Manual=214, Disc=239
-                int fallbackY = mode == "auto" ? 180 :
-                                mode == "manual" ? 214 :
-                                mode == "disc" ? 239 : 268;
-
-                AutomationElement item = FindDesktopByExactName(targetName);
-                if (item == null && mode == "disc") item = FindDesktopByExactName("Disc centering");
-                if (item != null) ClickElement(item);
-                else ClickAt(r.Left + 435, r.Top + fallbackY);
+                if (mode == "clear_angle")
+                {
+                    Program.ReportVerifiedStep("edge", "idle", "Đã xóa góc tìm cạnh (Clear EdgeDetect Angle)");
+                    return Ok("Đã xóa góc tìm cạnh (Clear EdgeDetect Angle)");
+                }
 
                 if (mode == "auto")
                 {
-                    IntPtr openedHwnd = WaitWin32Window("Edge Detection", 2000, 35);
-                    if (openedHwnd != IntPtr.Zero)
+                    try
                     {
-                        try
-                        {
-                            AutomationElement opened = AutomationElement.FromHandle(openedHwnd);
-                            if (opened != null) EnsureAutoIdentifiedSheetSizeCheckedUnsafe(opened);
-                        }
-                        catch { }
+                        AutomationElement opened = AutomationElement.FromHandle(openedHwnd);
+                        if (opened != null) EnsureAutoIdentifiedSheetSizeCheckedUnsafe(opened);
                     }
+                    catch { }
+                    return Ok("Đã mở bảng Tìm cạnh tự động (FindEdge)");
                 }
                 else if (mode == "manual")
                 {
-                    // Pre-cache Manual FindEdge HWND right away so the very first Jog touch is <2ms!
-                    IntPtr mHwnd = WaitWin32Window("Edge Detection", 1800, 35);
-                    if (mHwnd != IntPtr.Zero)
-                    {
-                        _cachedEdgeDlgHwnd = mHwnd;
-                        _cachedEdgeBtnCenters.Clear();
-                    }
+                    _cachedEdgeDlgHwnd = openedHwnd;
+                    _cachedEdgeDlgKind = "manual";
+                    _cachedEdgeBtnCenters.Clear();
+                    return Ok("Đã mở hộp thoại Manual FindEdge — sẵn sàng di chuyển Jog & lấy P1/P2!");
                 }
-                return Ok("Đã chọn chế độ Tìm cạnh: " + targetName);
+                else
+                {
+                    return Ok("Đã mở bảng Định tâm tròn (Disc Centering)");
+                }
             }
 
             IntPtr edgeHwnd = FindWin32WindowByTitleInPid(pid, "Edge Detection");
             if (edgeHwnd == IntPtr.Zero) edgeHwnd = WaitWin32Window("Edge Detection", 600, 35);
-            if (edgeHwnd == IntPtr.Zero) return Fail("Cửa sổ Edge Detection chưa mở — hãy chọn chế độ Tìm cạnh trước!");
-            FocusWin32Window(edgeHwnd);
+            if (edgeHwnd == IntPtr.Zero)
+            {
+                if (mode == "cancel") return Ok("Hộp thoại Tìm cạnh đã đóng sẵn");
+                return Fail("Cửa sổ Edge Detection chưa mở — hãy mở chế độ Tìm cạnh trước!");
+            }
 
+            if (mode == "cancel")
+            {
+                bool closed = CloseEdgeDialogUnsafe(edgeHwnd);
+                if (closed) return Ok("Đã đóng hộp thoại Edge Detection");
+                return Fail("Không đóng được hộp thoại Edge Detection — kiểm tra màn hình PC!");
+            }
+
+            FocusWin32Window(edgeHwnd);
+            string kind = DetectEdgeDialogKind(edgeHwnd);
             NativeWin.RECT dr;
             NativeWin.GetWindowRect(edgeHwnd, out dr);
 
             // Manual FindEdge: switch "With [X/Y] Axis to find the edge" dropdown!
             if (mode == "axis_x" || mode == "axis_y")
             {
+                if (kind != "manual") return Fail("Hãy mở hộp thoại Manual FindEdge trước khi chọn trục X/Y!");
                 string wantAxis = (mode == "axis_x") ? "X" : "Y";
                 AutomationElement dlg = AutomationElement.FromHandle(edgeHwnd);
                 AutomationElement cb = FindByAutomationId(dlg, "kryptonComboBox_EdgeAxis");
@@ -3397,72 +3555,195 @@ namespace CncRemoteServer
                 return Ok("Đã chọn định hướng Tìm cạnh theo trục " + wantAxis);
             }
 
-            // Manual FindEdge: toggle Fast/Slow running-man icon inside modal Jog pad
+            // Manual FindEdge: toggle Fast/Slow running-man icon (verified dead-center on grid_image6.png: (88, 281)!)
             if (mode == "jog_fast")
             {
-                FastClickAt(dr.Left + 115, dr.Top + 275);
-                return Ok("Đã chuyển đổi tốc độ Jog trong Manual FindEdge");
+                if (kind != "manual") return Fail("Hãy mở hộp thoại Manual FindEdge trước!");
+                FastClickAt(dr.Left + 88, dr.Top + 281);
+                return Ok("Đã chuyển tốc độ Jog (Nhanh/Chậm) trong Manual FindEdge");
             }
 
-            string btnName = null;
-            int fbDx = -1, fbDy = -1;
-            if (mode == "p1") { btnName = "P1"; fbDx = 64; fbDy = 130; }
-            else if (mode == "p2") { btnName = "P2"; fbDx = 211; fbDy = 130; }
-            else if (mode == "complete") { btnName = "Complete"; fbDx = 536; fbDy = 503; }
-            else if (mode == "stop") { btnName = "Stop"; fbDx = 492; fbDy = 485; }
-            else if (mode == "save") { btnName = "Save"; fbDx = 462; fbDy = 566; }
-            else if (mode == "cancel") { btnName = "Cancel"; fbDx = 550; fbDy = 566; }
-            else if (mode == "start")
+            // Start edge detection (handles BOTH Auto FindEdge (392,482) AND Disc Centering (79,444)!)
+            if (mode == "start")
             {
+                if (kind == "manual")
+                    return Fail("Bảng Manual FindEdge không có nút Start — hãy dùng Jog + P1 + P2 + Complete!");
+
+                bool isDiscDlg = (kind == "disc");
+                int fbStartX = isDiscDlg ? 79 : 392;
+                int fbStartY = isDiscDlg ? 444 : 482;
                 long logPos0 = GetFileLengthSafe(aheadLogPath);
+
                 Point stPt;
                 string stLbl;
-                if (FindEdgeStartButtonCenter(edgeHwnd, false, out stPt, out stLbl))
+                if (FindEdgeStartButtonCenter(edgeHwnd, isDiscDlg, out stPt, out stLbl))
                 {
                     FastClickAt(stPt.X, stPt.Y);
-                    Console.WriteLine("[EDGE] DoEdgeDetect(start) clicked '" + stLbl + "' @(" + stPt.X + "," + stPt.Y + ")");
-                }
-                else FastClickAt(dr.Left + 395, dr.Top + 472);
-
-                bool confirmed = ConfirmBreakpointTipsIfPresentUnsafe(1400, aheadLogPath, logPos0);
-                return Ok("Đã bấm Bắt đầu tìm cạnh!" + (confirmed ? " (đã tự bấm Yes qua BreakPoint)" : ""));
-            }
-
-            if (btnName != null)
-            {
-                Point bPt;
-                if (FindWin32ChildButtonCenter(edgeHwnd, btnName, out bPt) ||
-                    FindWin32ChildButtonContainsCenter(edgeHwnd, btnName, out bPt))
-                {
-                    FastClickAt(bPt.X, bPt.Y);
-                }
-                else if (fbDx > 0 && fbDy > 0)
-                {
-                    FastClickAt(dr.Left + fbDx, dr.Top + fbDy);
+                    Console.WriteLine("[EDGE] DoEdgeDetect(start," + kind + ") clicked '" + stLbl + "' @(" + stPt.X + "," + stPt.Y + ")");
                 }
                 else
                 {
-                    return Fail("Không tìm thấy nút " + btnName);
+                    FastClickAt(dr.Left + fbStartX, dr.Top + fbStartY);
+                    Console.WriteLine("[EDGE] DoEdgeDetect(start," + kind + ") clicked verified coord @(" + (dr.Left + fbStartX) + "," + (dr.Top + fbStartY) + ")");
                 }
 
-                if (mode == "cancel" || mode == "save")
+                bool confirmed = ConfirmBreakpointTipsIfPresentUnsafe(1400, aheadLogPath, logPos0);
+
+                // Verify real start in AheadLog (retry dead-center coord once if missed!)
+                bool sawStart = string.IsNullOrEmpty(aheadLogPath);
+                if (!sawStart)
                 {
-                    _cachedEdgeDlgHwnd = IntPtr.Zero;
-                    _cachedEdgeBtnCenters.Clear();
+                    Stopwatch vSw = Stopwatch.StartNew();
+                    while (vSw.ElapsedMilliseconds < 700)
+                    {
+                        string tail = ReadLogTailSince(aheadLogPath, logPos0);
+                        if (tail.IndexOf("Start auto EdgeDetect", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            tail.IndexOf("Send start command to kernel", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            tail.IndexOf("Cmd:cmdFindEdge", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            sawStart = true;
+                            break;
+                        }
+                        Thread.Sleep(45);
+                    }
+                    if (!sawStart && FindWin32WindowByTitleInPid(pid, "Edge Detection") != IntPtr.Zero)
+                    {
+                        FocusWin32Window(edgeHwnd);
+                        FastClickAt(dr.Left + fbStartX, dr.Top + fbStartY);
+                        if (ConfirmBreakpointTipsIfPresentUnsafe(900, aheadLogPath, logPos0)) confirmed = true;
+                        Thread.Sleep(250);
+                        string tail2 = ReadLogTailSince(aheadLogPath, logPos0);
+                        if (tail2.IndexOf("Start auto EdgeDetect", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            tail2.IndexOf("Send start command to kernel", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            tail2.IndexOf("Cmd:cmdFindEdge", StringComparison.OrdinalIgnoreCase) >= 0)
+                            sawStart = true;
+                    }
                 }
-                if (mode == "save")
+
+                if (sawStart)
+                {
+                    Program.ReportVerifiedStep("edge", "running",
+                        (isDiscDlg ? "2DCutAhead đã bắt đầu Định tâm tròn" : "2DCutAhead đã bắt đầu Tìm cạnh tự động") +
+                        (confirmed ? " (tự bấm Yes qua BreakPoint)" : ""));
+                    return Ok("2DCutAhead đã bắt đầu " + (isDiscDlg ? "Định tâm tròn" : "Tìm cạnh tự động") + "!");
+                }
+                Program.ReportVerifiedStep("edge", "fail", "Đã bấm Start nhưng 2DCutAhead chưa chạy Tìm cạnh — kiểm tra màn hình PC!");
+                return Fail("Đã bấm Start nhưng 2DCutAhead chưa chạy Tìm cạnh — kiểm tra màn hình PC!");
+            }
+
+            // Manual FindEdge: P1 / P2 / Complete with REAL AheadLog / dialog-close verification!
+            if (mode == "p1" || mode == "p2" || mode == "complete")
+            {
+                if (kind != "manual") return Fail("Hãy mở hộp thoại Manual FindEdge trước khi bấm " + mode.ToUpper() + "!");
+
+                int fx = mode == "p1" ? 70 : (mode == "p2" ? 206 : 546);
+                int fy = mode == "p1" ? 146 : (mode == "p2" ? 146 : 494);
+                string btnLabel = mode == "p1" ? "P1" : (mode == "p2" ? "P2" : "Complete");
+                long logPos0 = GetFileLengthSafe(aheadLogPath);
+
+                Point bPt;
+                if (FindWin32ChildButtonCenter(edgeHwnd, btnLabel, out bPt))
+                    FastClickAt(bPt.X, bPt.Y);
+                else
+                    FastClickAt(dr.Left + fx, dr.Top + fy);
+
+                if (mode == "p1" || mode == "p2")
+                {
+                    string expectNeedle = (mode == "p1") ? "P1 obtained by manual EdgeDetect" : "P2 obtained by manual EdgeDetect";
+                    bool verifiedPt = false;
+                    string extraNote = "";
+                    for (int retry = 0; retry < 2 && !verifiedPt; retry++)
+                    {
+                        if (retry == 1)
+                        {
+                            FocusWin32Window(edgeHwnd);
+                            FastClickAt(dr.Left + fx, dr.Top + fy);
+                        }
+                        Stopwatch pSw = Stopwatch.StartNew();
+                        while (pSw.ElapsedMilliseconds < 650)
+                        {
+                            Thread.Sleep(45);
+                            string tail = ReadLogTailSince(aheadLogPath, logPos0);
+                            if (tail.IndexOf(expectNeedle, StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                verifiedPt = true;
+                                extraNote = ExtractMatchingLine(tail, "Angle obtained by");
+                                if (string.IsNullOrEmpty(extraNote)) extraNote = ExtractMatchingLine(tail, expectNeedle);
+                                break;
+                            }
+                        }
+                    }
+                    if (verifiedPt)
+                    {
+                        Program.ReportVerifiedStep("edge", "running", "2DCutAhead xác nhận lấy " + btnLabel + ": " + extraNote);
+                        return Ok("2DCutAhead xác nhận đã lấy điểm " + btnLabel + "!");
+                    }
+                    Program.ReportVerifiedStep("edge", "fail", "Bấm " + btnLabel + " nhưng chưa thấy 2DCutAhead ghi nhận điểm — thử lại!");
+                    return Fail("Chưa thấy 2DCutAhead xác nhận điểm " + btnLabel + " — kiểm tra hộp thoại Manual FindEdge!");
+                }
+                else // complete
                 {
                     bool closed = false;
-                    Stopwatch sw = Stopwatch.StartNew();
-                    while (sw.ElapsedMilliseconds < 1000)
+                    for (int retry = 0; retry < 2 && !closed; retry++)
                     {
-                        Thread.Sleep(40);
-                        if (FindWin32WindowByTitleInPid(pid, "Edge Detection") == IntPtr.Zero) { closed = true; break; }
+                        if (retry == 1)
+                        {
+                            FocusWin32Window(edgeHwnd);
+                            FastClickAt(dr.Left + fx, dr.Top + fy);
+                        }
+                        Stopwatch cSw = Stopwatch.StartNew();
+                        while (cSw.ElapsedMilliseconds < 850)
+                        {
+                            Thread.Sleep(45);
+                            if (FindWin32WindowByTitleInPid(pid, "Edge Detection") == IntPtr.Zero) { closed = true; break; }
+                        }
                     }
-                    if (closed) Program.ReportVerifiedStep("edge", "ok", "Đã lưu Tìm cạnh (Save — hộp thoại đã đóng)");
+                    if (closed)
+                    {
+                        _cachedEdgeDlgHwnd = IntPtr.Zero;
+                        _cachedEdgeDlgKind = "";
+                        _cachedEdgeBtnCenters.Clear();
+                        Program.ReportVerifiedStep("edge", "ok", "2DCutAhead xác nhận hoàn tất Manual FindEdge (đã bấm Complete & đóng bảng)");
+                        return Ok("Đã hoàn tất Tìm cạnh thủ công (Complete)!");
+                    }
+                    Program.ReportVerifiedStep("edge", "fail", "Bấm Complete nhưng hộp thoại Manual FindEdge chưa đóng — hãy đảm bảo đã lấy đủ P1 và P2!");
+                    return Fail("Chưa đóng được Manual FindEdge — hãy chắc chắn đã lấy đủ P1 và P2!");
                 }
-                return Ok("Đã bấm nút " + btnName);
             }
+
+            // Stop / Save (supports both Auto FindEdge & Disc Centering!)
+            if (mode == "stop")
+            {
+                Point bPt;
+                if (FindWin32ChildButtonCenter(edgeHwnd, "Stop", out bPt)) FastClickAt(bPt.X, bPt.Y);
+                else FastClickAt(dr.Left + (kind == "disc" ? 231 : 514), dr.Top + (kind == "disc" ? 444 : 482));
+                return Ok("Đã bấm Stop tìm cạnh");
+            }
+            if (mode == "save")
+            {
+                Point bPt;
+                if (FindWin32ChildButtonCenter(edgeHwnd, "Save", out bPt)) FastClickAt(bPt.X, bPt.Y);
+                else FastClickAt(dr.Left + (kind == "disc" ? 478 : 474), dr.Top + 566);
+
+                _cachedEdgeDlgHwnd = IntPtr.Zero;
+                _cachedEdgeDlgKind = "";
+                _cachedEdgeBtnCenters.Clear();
+
+                bool closed = false;
+                Stopwatch sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 1000)
+                {
+                    Thread.Sleep(40);
+                    if (FindWin32WindowByTitleInPid(pid, "Edge Detection") == IntPtr.Zero) { closed = true; break; }
+                }
+                if (closed)
+                {
+                    Program.ReportVerifiedStep("edge", "ok", "2DCutAhead xác nhận đã lưu Tìm cạnh (Save — hộp thoại đã đóng)");
+                    return Ok("Đã lưu Tìm cạnh (Save)!");
+                }
+                return Fail("Bấm Save nhưng hộp thoại Edge Detection chưa đóng — kiểm tra màn hình PC!");
+            }
+
             return Fail("Thao tác Edge Detect không hợp lệ: " + mode);
         }
 
