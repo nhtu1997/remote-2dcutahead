@@ -192,7 +192,7 @@
             <button class="wf-btn" data-open-modal="modalScale">📏 Scale kích thước<small>Rộng × Cao + Khóa</small></button>
             <button class="wf-btn" id="btnWfGoFiles">📂 Chọn Bản vẽ/Thép<small>Nạp 1 chạm</small></button>
             <button class="wf-btn" data-open-modal="modalTransform">🔄 Xoay / Lật<small>45° / 90° / 180°</small></button>
-            <button class="wf-btn" data-open-modal="modalCreateShape">⬜⭕📐 Tạo hình<small>Tròn / Bản mã / Ke tam giác</small></button>
+            <button class="wf-btn" data-open-modal="modalCreateShape">⬜⭕📐 Tạo hình<small>Tròn / Bản mã / Ke / Đường thẳng</small></button>
             <button class="wf-btn" data-open-modal="modalEdge">📐 Edge Detect<small>Auto / P1-P2 / Tròn</small></button>
           </div>
           <button class="wf-btn wf-btn-wide" data-open-modal="modalZeroRef">🎯 Gốc Zero Ref <small>(9 vị trí gốc tương đối)</small></button>
@@ -427,7 +427,7 @@
         <div class="card">
           <div class="card-title">Cập nhật App Android từ GitHub</div>
           <div class="info-note">
-            App: <strong id="lblAppVersion">v1.9.2</strong>
+            App: <strong id="lblAppVersion">v1.10.0</strong>
             <span id="lblPlatformTag" class="badge">Web</span>
             • PC Server: <strong id="lblServerVersion">--</strong>
           </div>
@@ -556,6 +556,7 @@
         <button class="shape-tab active" data-shapetab="circle">⭕ Hình Tròn</button>
         <button class="shape-tab" data-shapetab="rect">⬜ Bản Mã</button>
         <button class="shape-tab" data-shapetab="triangle">📐 Ke Tam Giác</button>
+        <button class="shape-tab" data-shapetab="line">📏 Đường Thẳng</button>
       </div>
 
       <!-- LIVE 2D CAD PREVIEW -->
@@ -650,6 +651,27 @@
           <span>Chỉ 1 tam giác đơn (tắt = ghép đôi hình chữ nhật + đường cắt chéo)</span>
           <input id="shTriSingle" type="checkbox" />
         </label>
+      </div>
+
+      <!-- FORM 4: ĐƯỜNG THẲNG (NGANG / DỌC — ĐỂ 1 Ô = 0 ĐỂ CHỌN HƯỚNG) -->
+      <div id="shapeForm-line" class="shape-form hidden">
+        <div class="line-mode-row">
+          <button type="button" class="line-mode-btn active" id="btnLineOnlyH">↔ Chỉ Đường Ngang</button>
+          <button type="button" class="line-mode-btn" id="btnLineOnlyV">↕ Chỉ Đường Dọc</button>
+        </div>
+        <div class="shape-grid2">
+          <div class="form-group">
+            <label>Đường Ngang - X (mm)</label>
+            <input id="shLineX" type="text" inputmode="decimal" value="1000" />
+          </div>
+          <div class="form-group">
+            <label>Đường Dọc - Y (mm)</label>
+            <input id="shLineY" type="text" inputmode="decimal" value="0" />
+          </div>
+        </div>
+        <div class="info-note" style="margin-top:0;margin-bottom:6px;">
+          💡 Nhập <strong>Ngang = 0</strong> → <strong>Đường Dọc</strong> • Nhập <strong>Dọc = 0</strong> → <strong>Đường Ngang</strong> (hiển thị độ dài trực tiếp trên hình).
+        </div>
       </div>
 
       <!-- ZERO REF 9-BUTTON GRID INSIDE SHAPE BUILDER (Per Page 2 visual mockup!) -->

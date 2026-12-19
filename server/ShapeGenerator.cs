@@ -221,6 +221,43 @@ namespace CncRemoteServer
                 fileName = "KeTamGiac_" + FmtTag(side1) + "x" + FmtTag(side2) + (singleOnly ? "_Don.dxf" : "_Doi.dxf");
                 summary = "Ke tam giác " + Fmt(side1) + "×" + Fmt(side2) + " mm (" + (singleOnly ? "1 chiếc đơn" : "ghép đôi + đường chéo") + ")";
             }
+            else if (kind == "line")
+            {
+                double horz = GetDbl(args, "horizontal", 0); // Ngang (X)
+                double vert = GetDbl(args, "vertical", 0);   // Dọc (Y)
+
+                if (horz < 0 || vert < 0)
+                    return Fail("Kích thước Ngang và Dọc không được âm");
+                if (horz <= 0.5 && vert <= 0.5)
+                    return Fail("Hãy nhập kích thước Ngang hoặc Dọc > 0.5 mm");
+                if (horz > 6200 || vert > 6200)
+                    return Fail("Kích thước đường thẳng vượt giới hạn bàn cắt (tối đa 6200 mm)");
+
+                AppendHeader(sb);
+                if (vert <= 0.0001)
+                {
+                    // Đường Ngang (horizontal along X axis)
+                    AddLine(sb, 0, 0, horz, 0, "0");
+                    fileName = "DuongNgang_" + FmtTag(horz) + "mm.dxf";
+                    summary = "Đường Ngang " + Fmt(horz) + " mm";
+                }
+                else if (horz <= 0.0001)
+                {
+                    // Đường Dọc (vertical along Y axis)
+                    AddLine(sb, 0, 0, 0, vert, "0");
+                    fileName = "DuongDoc_" + FmtTag(vert) + "mm.dxf";
+                    summary = "Đường Dọc " + Fmt(vert) + " mm";
+                }
+                else
+                {
+                    // Đường Chéo (diagonal from (0,0) to (horz, vert))
+                    AddLine(sb, 0, 0, horz, vert, "0");
+                    double diag = Math.Round(Math.Sqrt(horz * horz + vert * vert), 2);
+                    fileName = "DuongCheo_" + FmtTag(horz) + "x" + FmtTag(vert) + "mm.dxf";
+                    summary = "Đường thẳng chéo " + Fmt(horz) + "×" + Fmt(vert) + " mm (dài " + Fmt(diag) + " mm)";
+                }
+                AppendFooter(sb);
+            }
             else
             {
                 return Fail("Loại hình không hỗ trợ: " + kind);

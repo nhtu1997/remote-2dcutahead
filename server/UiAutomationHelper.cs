@@ -2669,12 +2669,17 @@ namespace CncRemoteServer
                 Thread.Sleep(150);
             }
 
-            // Directly run Favorites -> Sort -> Smaller Shape Prior (reusing the selection — NO duplicate Ctrl+A!)
-            lock (UiLock)
+            bool isSingleLine = GetStr(args, "kind", "").Trim().Equals("line", StringComparison.OrdinalIgnoreCase);
+
+            // Directly run Favorites -> Sort -> Smaller Shape Prior for multi-contour shapes (skip for 1-segment straight line!)
+            if (!isSingleLine)
             {
-                DoSortSmallerShapePrior(!loadedViaOpc);
+                lock (UiLock)
+                {
+                    DoSortSmallerShapePrior(!loadedViaOpc);
+                }
+                Thread.Sleep(120);
             }
-            Thread.Sleep(120);
 
             // Apply requested Zero Ref immediately if chosen (no redundant 3rd Ctrl+A!)
             if (!string.IsNullOrWhiteSpace(zeroRef) && !zeroRef.Equals("none", StringComparison.OrdinalIgnoreCase))
@@ -2685,13 +2690,14 @@ namespace CncRemoteServer
                 }
             }
 
+            string prefixMsg = isSingleLine ? "Đã tạo & nạp đường thẳng: " : "Đã tạo, nạp & sắp cắt lỗ nhỏ trước: ";
             return new Dictionary<string, object>
             {
                 { "ok", true },
                 { "fileName", Path.GetFileName(fullPath) },
                 { "fullPath", fullPath },
                 { "viaOpcUa", loadedViaOpc },
-                { "message", "Đã tạo, nạp & sắp cắt lỗ nhỏ trước: " + summary + (string.IsNullOrWhiteSpace(zeroRef) || zeroRef == "none" ? "" : (" (Zero: " + zeroRef + ")")) + (loadedViaOpc ? " [OPC UA]" : "") }
+                { "message", prefixMsg + summary + (string.IsNullOrWhiteSpace(zeroRef) || zeroRef == "none" ? "" : (" (Zero: " + zeroRef + ")")) + (loadedViaOpc ? " [OPC UA]" : "") }
             };
         }
 

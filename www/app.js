@@ -1,8 +1,8 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "1.9.2";
-  const MIN_SERVER_VERSION = "1.9.2";
+  const APP_VERSION = "1.10.0";
+  const MIN_SERVER_VERSION = "1.10.0";
   const DEFAULT_PIN = "130397";
   const isAndroid = typeof window.AndroidBridge !== "undefined";
 
@@ -1268,12 +1268,12 @@
     document.querySelectorAll("[data-shapetab]").forEach((b) => {
       b.classList.toggle("active", b.dataset.shapetab === kind);
     });
-    ["circle", "rect", "triangle"].forEach((k) => {
+    ["circle", "rect", "triangle", "line"].forEach((k) => {
       const f = $("shapeForm-" + k);
       if (f) f.classList.toggle("hidden", k !== kind);
     });
-    // Smart default Zero Ref: Center for Circle, Top Right for Rect/Triangle
-    setShapeZeroRef(kind === "circle" ? "Center" : "Top Right");
+    // Smart default Zero Ref: Center for Circle, Bottom Left for Line, Top Right for Rect/Triangle
+    setShapeZeroRef(kind === "circle" ? "Center" : (kind === "line" ? "Bottom Left" : "Top Right"));
     renderShapePreview();
   }
 
@@ -1405,6 +1405,61 @@
       }
       out += `<text x="${(x0 - 6).toFixed(1)}" y="${cy}" text-anchor="end" fill="#facc15" font-size="11" font-family="Consolas">C1: ${s1}</text>`;
       out += `<text x="${cx}" y="${(y0 + ph + 14).toFixed(1)}" text-anchor="middle" fill="#facc15" font-size="11" font-family="Consolas">Cạnh 2: ${s2}</text>`;
+    } else if (state.activeShapeTab === "line") {
+      const lx = pNum("shLineX");
+      const ly = pNum("shLineY");
+      if ($("btnLineOnlyH")) $("btnLineOnlyH").classList.toggle("active", lx > 0 && ly <= 0);
+      if ($("btnLineOnlyV")) $("btnLineOnlyV").classList.toggle("active", ly > 0 && lx <= 0);
+
+      if (lx < 0 || ly < 0) {
+        warn = true;
+        msg = "⚠ Kích thước Ngang / Dọc không được âm!";
+      } else if (lx <= 0 && ly <= 0) {
+        note.textContent = "Nhập kích thước Ngang hoặc Dọc > 0 mm";
+        svg.innerHTML = out;
+        return;
+      } else if (ly <= 0) {
+        // Horizontal line (Đường Ngang) matching user's AutoCAD diagram: red cut line + green top dimension bracket + yellow size!
+        const x1 = 34, x2 = 226, yLine = 98, yDim = 66;
+        out += `<line x1="${x1}" y1="${yLine}" x2="${x1}" y2="${yDim}" stroke="#22c55e" stroke-width="1.2"/>`;
+        out += `<line x1="${x2}" y1="${yLine}" x2="${x2}" y2="${yDim}" stroke="#22c55e" stroke-width="1.2"/>`;
+        out += `<line x1="${x1}" y1="${yDim}" x2="${x2}" y2="${yDim}" stroke="#22c55e" stroke-width="1.3"/>`;
+        out += `<line x1="${x1}" y1="${yLine}" x2="${x2}" y2="${yLine}" stroke="#f97316" stroke-width="3.2" stroke-linecap="round"/>`;
+        out += `<circle cx="${x1}" cy="${yLine}" r="3.5" fill="#fb923c"/>`;
+        out += `<circle cx="${x2}" cy="${yLine}" r="3.5" fill="#fb923c"/>`;
+        out += `<text x="${cx}" y="${yDim - 7}" text-anchor="middle" fill="#facc15" font-size="13.5" font-weight="bold" font-family="Consolas">${lx} mm</text>`;
+        out += `<text x="${cx}" y="${yLine + 24}" text-anchor="middle" fill="#fb923c" font-size="13" font-weight="bold">↔ Đường Ngang (Trục X)</text>`;
+        msg = `Đường Ngang dài ${lx} mm (Dọc = 0)`;
+      } else if (lx <= 0) {
+        // Vertical line (Đường Dọc) matching user's AutoCAD diagram: red cut line + green left dimension bracket + yellow size!
+        const xLine = 148, xDim = 114, y1 = 18, y2 = 134;
+        out += `<line x1="${xLine}" y1="${y1}" x2="${xDim}" y2="${y1}" stroke="#22c55e" stroke-width="1.2"/>`;
+        out += `<line x1="${xLine}" y1="${y2}" x2="${xDim}" y2="${y2}" stroke="#22c55e" stroke-width="1.2"/>`;
+        out += `<line x1="${xDim}" y1="${y1}" x2="${xDim}" y2="${y2}" stroke="#22c55e" stroke-width="1.3"/>`;
+        out += `<line x1="${xLine}" y1="${y1}" x2="${xLine}" y2="${y2}" stroke="#f97316" stroke-width="3.2" stroke-linecap="round"/>`;
+        out += `<circle cx="${xLine}" cy="${y1}" r="3.5" fill="#fb923c"/>`;
+        out += `<circle cx="${xLine}" cy="${y2}" r="3.5" fill="#fb923c"/>`;
+        out += `<text x="${xDim - 8}" y="${(y1 + y2) / 2 + 4}" text-anchor="end" fill="#facc15" font-size="13.5" font-weight="bold" font-family="Consolas">${ly} mm</text>`;
+        out += `<text x="${cx}" y="155" text-anchor="middle" fill="#fb923c" font-size="13" font-weight="bold">↕ Đường Dọc (Trục Y)</text>`;
+        msg = `Đường Dọc dài ${ly} mm (Ngang = 0)`;
+      } else {
+        // Both > 0: diagonal straight line with live X, Y and hypotenuse length
+        const sc = Math.min(165 / lx, 105 / ly);
+        const pw = Math.max(14, lx * sc);
+        const ph = Math.max(14, ly * sc);
+        const x0 = cx - pw / 2, y0 = cy + ph / 2 - 4;
+        const x1 = x0 + pw, y1 = y0 - ph;
+        const diag = Math.sqrt(lx * lx + ly * ly).toFixed(1);
+        out += `<line x1="${x0.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${y0.toFixed(1)}" stroke="#22c55e" stroke-dasharray="4 3" stroke-width="1.2"/>`;
+        out += `<line x1="${x1.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${y1.toFixed(1)}" stroke="#22c55e" stroke-dasharray="4 3" stroke-width="1.2"/>`;
+        out += `<line x1="${x0.toFixed(1)}" y1="${y0.toFixed(1)}" x2="${x1.toFixed(1)}" y2="${y1.toFixed(1)}" stroke="#f97316" stroke-width="3" stroke-linecap="round"/>`;
+        out += `<circle cx="${x0.toFixed(1)}" cy="${y0.toFixed(1)}" r="3.2" fill="#fb923c"/>`;
+        out += `<circle cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" r="3.2" fill="#fb923c"/>`;
+        out += `<text x="${cx}" y="${(y0 + 15).toFixed(1)}" text-anchor="middle" fill="#facc15" font-size="11.5" font-family="Consolas">Ngang: ${lx} mm</text>`;
+        out += `<text x="${(x1 + 6).toFixed(1)}" y="${((y0 + y1) / 2 + 4).toFixed(1)}" fill="#facc15" font-size="11.5" font-family="Consolas">Dọc: ${ly}</text>`;
+        out += `<text x="${(x0 + pw * 0.42).toFixed(1)}" y="${(y0 - ph * 0.56 - 6).toFixed(1)}" text-anchor="end" fill="#fb923c" font-size="12" font-weight="bold" font-family="Consolas">L=${diag}mm</text>`;
+        msg = `Đường chéo ${lx}×${ly} mm (dài ${diag} mm) • Để 1 ô = 0 cho đường thẳng đứng/ngang`;
+      }
     }
 
     svg.innerHTML = out;
@@ -1437,6 +1492,9 @@
       payload.side1 = pNum("shTriS1");
       payload.side2 = pNum("shTriS2");
       payload.singleOnly = !!($("shTriSingle") && $("shTriSingle").checked);
+    } else if (kind === "line") {
+      payload.horizontal = pNum("shLineX");
+      payload.vertical = pNum("shLineY");
     }
 
     haptic(25);
@@ -1902,11 +1960,27 @@
     [
       "shCirOuter", "shCirInner", "shCirBolts", "shCirBoltD", "shCirPcd",
       "shRectW", "shRectH", "shRectCenterD", "shRectCenterX", "shRectCenterY", "shRectBoltD", "shRectMarginX", "shRectMarginY",
-      "shTriS1", "shTriS2"
+      "shTriS1", "shTriS2", "shLineX", "shLineY"
     ].forEach((id) => {
       const el = $(id);
       if (el) el.addEventListener("input", renderShapePreview);
     });
+    if ($("btnLineOnlyH")) $("btnLineOnlyH").onclick = () => {
+      haptic(15);
+      const curX = pNum("shLineX");
+      const curY = pNum("shLineY");
+      if (curX <= 0) $("shLineX").value = curY > 0 ? String(curY) : "1000";
+      $("shLineY").value = "0";
+      renderShapePreview();
+    };
+    if ($("btnLineOnlyV")) $("btnLineOnlyV").onclick = () => {
+      haptic(15);
+      const curX = pNum("shLineX");
+      const curY = pNum("shLineY");
+      if (curY <= 0) $("shLineY").value = curX > 0 ? String(curX) : "1000";
+      $("shLineX").value = "0";
+      renderShapePreview();
+    };
     if ($("shTriSingle")) $("shTriSingle").addEventListener("change", renderShapePreview);
     if ($("btnShapeCreate")) $("btnShapeCreate").onclick = submitCreateShape;
 
