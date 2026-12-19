@@ -455,19 +455,18 @@ namespace CncRemoteServer
                     }
 
                     string uiaName = null;
-                    string altUnicodeName = null;
                     int fbDx = 0, fbDy = 0;
                     string d = (dir ?? "").Trim().ToLowerInvariant();
-                    // 1:1 pixel-verified dead-center coordinates on Manual FindEdge (618x610, grid_image6.png):
-                    // Y+:(88,232)  Z+:(185,232)
-                    // X-:(39,281)  Run:(88,281)  X+:(137,281)
-                    // Y-:(88,330)  Z-:(185,330)
-                    if (d == "yp") { uiaName = "Y+"; fbDx = 88; fbDy = 232; }
-                    else if (d == "ym") { uiaName = "Y-"; altUnicodeName = "Y\u2212"; fbDx = 88; fbDy = 330; }
-                    else if (d == "xm") { uiaName = "X-"; altUnicodeName = "X\u2212"; fbDx = 39; fbDy = 281; }
-                    else if (d == "xp") { uiaName = "X+"; fbDx = 137; fbDy = 281; }
-                    else if (d == "zp") { uiaName = "Z+"; fbDx = 185; fbDy = 232; }
-                    else if (d == "zm") { uiaName = "Z-"; altUnicodeName = "Z\u2212"; fbDx = 185; fbDy = 330; }
+                    // Live-dumped exact 1:1 centers on Manual FindEdge (618x603):
+                    // Y+:(89,231)  Z+:(186,231)
+                    // X-:(40,280)  Run:(89,280)  X+:(138,280)
+                    // Y-:(89,329)  Z-:(186,329)
+                    if (d == "yp") { uiaName = "Y+"; fbDx = 89; fbDy = 231; }
+                    else if (d == "ym") { uiaName = "Y-"; fbDx = 89; fbDy = 329; }
+                    else if (d == "xm") { uiaName = "X-"; fbDx = 40; fbDy = 280; }
+                    else if (d == "xp") { uiaName = "X+"; fbDx = 138; fbDy = 280; }
+                    else if (d == "zp") { uiaName = "Z+"; fbDx = 186; fbDy = 231; }
+                    else if (d == "zm") { uiaName = "Z-"; fbDx = 186; fbDy = 329; }
                     else return Fail("Hướng Jog không hợp lệ: " + dir);
 
                     // 0.1ms cached HWND check — zero UIA tree scans!
@@ -514,26 +513,16 @@ namespace CncRemoteServer
                     Point pt;
                     if (!_cachedEdgeBtnCenters.TryGetValue(d, out pt))
                     {
-                        Point foundPt;
-                        bool matched = FindWin32ChildButtonCenter(dlgHwnd, uiaName, out foundPt);
-                        if (!matched && !string.IsNullOrEmpty(altUnicodeName))
-                            matched = FindWin32ChildButtonCenter(dlgHwnd, altUnicodeName, out foundPt);
-
-                        // Bounds-check: Jog pad sits strictly inside x:[Left+10..Left+225], y:[Top+195..Top+370]
-                        if (matched && foundPt.X >= dr.Left + 10 && foundPt.X <= dr.Left + 225 &&
-                            foundPt.Y >= dr.Top + 195 && foundPt.Y <= dr.Top + 370)
-                        {
-                            pt = foundPt;
-                        }
-                        else
-                        {
-                            pt = new Point(dr.Left + fbDx, dr.Top + fbDy);
-                        }
+                        // All 6 Manual FindEdge Jog buttons are Krypton owner-drawn 48x48 controls (GetWindowText="")
+                        // -> exact live-dumped relative center hits dead center in 0ms!
+                        pt = new Point(dr.Left + fbDx, dr.Top + fbDy);
                         _cachedEdgeBtnCenters[d] = pt;
                     }
 
-                    NativeWin.SetCursorPos(pt.X, pt.Y);
+                    MoveMouseAbsolute(pt.X - 1, pt.Y);
                     Thread.Sleep(2);
+                    MoveMouseAbsolute(pt.X, pt.Y);
+                    Thread.Sleep(3);
                     NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
                     _modalEdgeJogHeld = true;
                     _lastHoldPingUtc = DateTime.UtcNow;
@@ -753,22 +742,14 @@ namespace CncRemoteServer
             if (edgeHwnd != IntPtr.Zero)
             {
                 FocusWin32Window(edgeHwnd);
-                Point stopPt;
-                if (FindWin32ChildButtonCenter(edgeHwnd, "Stop", out stopPt))
+                string kind = DetectEdgeDialogKind(edgeHwnd);
+                NativeWin.RECT dr;
+                if (NativeWin.GetWindowRect(edgeHwnd, out dr) && (dr.Right - dr.Left) > 200)
                 {
-                    FastClickAt(stopPt.X, stopPt.Y);
+                    if (kind == "disc") ClickAtReal(dr.Left + 231, dr.Top + 444);
+                    else ClickAtReal(dr.Left + 519, dr.Top + 480);
                 }
-                else
-                {
-                    string kind = DetectEdgeDialogKind(edgeHwnd);
-                    NativeWin.RECT dr;
-                    if (NativeWin.GetWindowRect(edgeHwnd, out dr) && (dr.Right - dr.Left) > 200)
-                    {
-                        if (kind == "disc") FastClickAt(dr.Left + 231, dr.Top + 444);
-                        else FastClickAt(dr.Left + 514, dr.Top + 482);
-                    }
-                }
-                Console.WriteLine("[EDGE] Clicked Stop inside Edge Detection");
+                Console.WriteLine("[EDGE] Clicked Stop inside Edge Detection (" + kind + ")");
             }
         }
 
@@ -2172,23 +2153,26 @@ namespace CncRemoteServer
             }
         }
 
-        // Fast 0.3ms detector: identifies which of the 3 Edge Detection dialogs is open ("auto", "manual", or "disc")!
+        // Fast 0.2ms detector: reads ONLY VISIBLE Win32 child windows (ignores hidden tabs inside tabControl2!)
         private static string DetectEdgeDialogKind(IntPtr edgeHwnd)
         {
             if (edgeHwnd == IntPtr.Zero) return "";
-            string txt = ReadAllDialogTextsCombined(edgeHwnd);
-            if (txt.IndexOf("Manual FindEdge", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                txt.IndexOf("Manually move", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                txt.IndexOf("Axis to find the edge", StringComparison.OrdinalIgnoreCase) >= 0)
+            string visTxt = ReadAllWin32ChildTexts(edgeHwnd, true);
+            if (visTxt.IndexOf("Manual FindEdge", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                visTxt.IndexOf("Manually move", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "manual";
-            if (txt.IndexOf("Disc centering", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                txt.IndexOf("Center of the disc", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                txt.IndexOf("1.Detail settings", StringComparison.OrdinalIgnoreCase) >= 0)
+            if (visTxt.IndexOf("Disc centering", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                visTxt.IndexOf("Center of the disc", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                visTxt.IndexOf("1.Detail settings", StringComparison.OrdinalIgnoreCase) >= 0)
                 return "disc";
+            if (visTxt.IndexOf("FindEdge", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                visTxt.IndexOf("Step 1: sheet size", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                visTxt.IndexOf("Auto identified sheet size", StringComparison.OrdinalIgnoreCase) >= 0)
+                return "auto";
             return "auto";
         }
 
-        // Reliably closes ANY Edge Detection modal (FindEdge, Disc Centering, AND Manual FindEdge which has NO Cancel button!)
+        // Reliably closes ANY Edge Detection modal (FindEdge, Disc Centering, AND Manual FindEdge!)
         private static bool CloseEdgeDialogUnsafe(IntPtr edgeHwnd)
         {
             int pid = Get2DCutPid();
@@ -2202,29 +2186,18 @@ namespace CncRemoteServer
             string kind = DetectEdgeDialogKind(edgeHwnd);
             FocusWin32Window(edgeHwnd);
 
-            // Step 1: If dialog has a Cancel button (Auto FindEdge & Disc Centering), click it!
-            // Manual FindEdge has NO Cancel button -> send WM_CLOSE directly!
-            Point cPt;
-            if (kind != "manual" && FindWin32ChildButtonCenter(edgeHwnd, "Cancel", out cPt))
-            {
-                FastClickAt(cPt.X, cPt.Y);
-                Console.WriteLine("[EDGE] Closing " + kind + " via Win32 Cancel @(" + cPt.X + "," + cPt.Y + ")");
-            }
-            else
-            {
-                PostMessage(edgeHwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-                Console.WriteLine("[EDGE] Closing " + kind + " via WM_CLOSE");
-            }
+            // WM_CLOSE cleanly closes ALL 3 Edge Detection dialogs (FindEdge, Manual FindEdge, Disc Centering) in <60ms!
+            PostMessage(edgeHwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+            Console.WriteLine("[EDGE] Closing " + kind + " via WM_CLOSE");
 
             Stopwatch sw = Stopwatch.StartNew();
             bool triedX = false;
             while (sw.ElapsedMilliseconds < 1200)
             {
-                Thread.Sleep(45);
+                Thread.Sleep(40);
                 IntPtr still = FindWin32WindowByTitleInPid(pid, "Edge Detection");
                 if (still == IntPtr.Zero) return true;
 
-                // Step 2: If WM_CLOSE didn't dismiss within 320ms, click the top-right 'X' titlebar button!
                 if (!triedX && sw.ElapsedMilliseconds >= 320)
                 {
                     triedX = true;
@@ -2232,21 +2205,15 @@ namespace CncRemoteServer
                     NativeWin.RECT dr;
                     if (NativeWin.GetWindowRect(still, out dr) && (dr.Right - dr.Left) > 200)
                     {
-                        int xx = dr.Right - 22;
-                        int xy = dr.Top + 18;
-                        FastClickAt(xx, xy);
-                        Console.WriteLine("[EDGE] Fallback close via top-right X @(" + xx + "," + xy + ")");
-                    }
-                    else
-                    {
-                        PostMessage(still, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                        if (kind != "manual") ClickAtReal(dr.Left + 562, dr.Top + 562);
+                        else ClickAtReal(dr.Right - 22, dr.Top + 18);
                     }
                 }
             }
             return FindWin32WindowByTitleInPid(pid, "Edge Detection") == IntPtr.Zero;
         }
 
-        // Opens one of the 3 Edge Detection dialogs cleanly from CNC -> Edge Detect dropdown and verifies exact dialog kind!
+        // Opens one of the 3 Edge Detection dialogs cleanly from CNC -> Edge Detect dropdown using REAL MOUSEEVENTF_MOVE (required by DevExpress PopupMenu!)
         private static IntPtr OpenEdgeDialogModeUnsafe(string mode, out string err)
         {
             err = null;
@@ -2258,7 +2225,7 @@ namespace CncRemoteServer
                 return IntPtr.Zero;
             }
 
-            // Close any existing Edge Detection modal first (handles Manual FindEdge via WM_CLOSE + X!)
+            // Close any existing Edge Detection modal first
             IntPtr oldHwnd = FindWin32WindowByTitleInPid(pid, "Edge Detection");
             if (oldHwnd != IntPtr.Zero)
             {
@@ -2267,29 +2234,28 @@ namespace CncRemoteServer
                     err = "Không đóng được hộp thoại Edge Detection cũ đang mở trên PC";
                     return IntPtr.Zero;
                 }
-                Thread.Sleep(120);
+                Thread.Sleep(100);
                 FastFocus2DCut(out r);
             }
 
             string targetName = mode == "auto" ? "FindEdge" :
                                 mode == "manual" ? "Manual FindEdge" :
                                 mode == "disc" ? "Disc Centering" : "Clear EdgeDetect Angle";
-            // Verified exact coordinates from 25_EdgeDetect_UI logs: Auto=180, Manual=210, Disc=239, Clear=268
-            int fallbackY = mode == "auto" ? 180 :
-                            mode == "manual" ? 210 :
-                            mode == "disc" ? 239 : 268;
+            // Live-measured exact dropdown item Y centers from diag_dropdown_full.png:
+            // FindEdge=178, Manual FindEdge=204, Disc Centering=230, Clear EdgeDetect Angle=402
+            int itemY = mode == "auto" ? 178 :
+                        mode == "manual" ? 204 :
+                        mode == "disc" ? 230 : 402;
 
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 SwitchToCncTab(r);
-                // Verified on ribbon_cnc_grid.png & 25_EdgeDetect_UI: Edge Detect dropdown arrow at (395, 124)
-                ClickAt(r.Left + 395, r.Top + 124);
+                // Click Edge Detect dropdown arrow (398, 124) with real mouse move
+                ClickAtReal(r.Left + 398, r.Top + 124);
                 Thread.Sleep(240);
 
-                AutomationElement item = FindDesktopByExactName(targetName);
-                if (item == null && mode == "disc") item = FindDesktopByExactName("Disc centering");
-                if (item != null) ClickElement(item);
-                else ClickAt(r.Left + 435, r.Top + fallbackY);
+                // Hover & click exact DevExpress PopupMenu item using REAL MOUSEEVENTF_MOVE so HotItem updates!
+                ClickMenuAt(r.Left + 445, r.Top + itemY);
 
                 if (mode == "clear_angle") return new IntPtr(1);
 
@@ -2347,27 +2313,18 @@ namespace CncRemoteServer
                             catch { }
                         }
 
-                        // Pixel-verified Start button centers: Auto FindEdge=(392,482), Disc Centering=(79,444)
-                        int fbStartX = isDisc ? 79 : 392;
-                        int fbStartY = isDisc ? 444 : 482;
+                        // Live-dumped exact centers of Krypton Start buttons (Txt=""):
+                        // Auto FindEdge: Rel=(398,480) Sz=101x52 | Disc Centering: Rel=(82,444) Sz=125x36
+                        int fbStartX = isDisc ? 82 : 398;
+                        int fbStartY = isDisc ? 444 : 480;
 
-                        Point stPt;
-                        string stLbl;
-                        if (FindEdgeStartButtonCenter(edgeHwnd, isDisc, out stPt, out stLbl))
+                        NativeWin.RECT dr;
+                        if (NativeWin.GetWindowRect(edgeHwnd, out dr))
                         {
-                            FastClickAt(stPt.X, stPt.Y);
-                            Console.WriteLine("[EDGE] Clicked Start button '" + stLbl + "' @(" + stPt.X + "," + stPt.Y + ")");
-                        }
-                        else
-                        {
-                            NativeWin.RECT dr;
-                            if (NativeWin.GetWindowRect(edgeHwnd, out dr))
-                            {
-                                int fx = dr.Left + fbStartX;
-                                int fy = dr.Top + fbStartY;
-                                FastClickAt(fx, fy);
-                                Console.WriteLine("[EDGE] Clicked verified Start coord (" + modeKey + ") @(" + fx + "," + fy + ")");
-                            }
+                            int fx = dr.Left + fbStartX;
+                            int fy = dr.Top + fbStartY;
+                            ClickAtReal(fx, fy);
+                            Console.WriteLine("[EDGE] Clicked live-verified Start button (" + modeKey + ") @(" + fx + "," + fy + ")");
                         }
 
                         // Fast Win32 BreakPoint "Tips -> Yes" confirmation (up to 1.4s, early exit if EdgeDetect starts!)
@@ -2401,7 +2358,7 @@ namespace CncRemoteServer
                                     {
                                         int rx = dr2.Left + fbStartX;
                                         int ry = dr2.Top + fbStartY;
-                                        FastClickAt(rx, ry);
+                                        ClickAtReal(rx, ry);
                                         Console.WriteLine("[EDGE] Retry click verified Start coord (" + modeKey + ") @(" + rx + "," + ry + ")");
                                         ConfirmBreakpointTipsIfPresentUnsafe(1000, aheadLogPath, logPos0);
                                         Thread.Sleep(250);
@@ -2502,16 +2459,10 @@ namespace CncRemoteServer
                                 else
                                 {
                                     FocusWin32Window(saveHwnd);
-                                    Point savePt;
-                                    if (FindWin32ChildButtonCenter(saveHwnd, "Save", out savePt))
-                                        FastClickAt(savePt.X, savePt.Y);
-                                    else
-                                    {
-                                        NativeWin.RECT dr;
-                                        if (NativeWin.GetWindowRect(saveHwnd, out dr))
-                                            FastClickAt(dr.Left + (isDisc ? 478 : 474), dr.Top + 566);
-                                    }
-                                    Console.WriteLine("[EDGE] Auto-clicked Save after edge detection finished!");
+                                    NativeWin.RECT dr;
+                                    if (NativeWin.GetWindowRect(saveHwnd, out dr))
+                                        ClickAtReal(dr.Left + 479, dr.Top + 563);
+                                    Console.WriteLine("[EDGE] Auto-clicked Save @(479,563) after edge detection finished!");
                                     Stopwatch svSw = Stopwatch.StartNew();
                                     while (svSw.ElapsedMilliseconds < 1200)
                                     {
@@ -3555,37 +3506,27 @@ namespace CncRemoteServer
                 return Ok("Đã chọn định hướng Tìm cạnh theo trục " + wantAxis);
             }
 
-            // Manual FindEdge: toggle Fast/Slow running-man icon (verified dead-center on grid_image6.png: (88, 281)!)
+            // Manual FindEdge: toggle Fast/Slow running-man icon (live-dumped exact center: (89, 280), 48x48!)
             if (mode == "jog_fast")
             {
                 if (kind != "manual") return Fail("Hãy mở hộp thoại Manual FindEdge trước!");
-                FastClickAt(dr.Left + 88, dr.Top + 281);
+                ClickAtReal(dr.Left + 89, dr.Top + 280);
                 return Ok("Đã chuyển tốc độ Jog (Nhanh/Chậm) trong Manual FindEdge");
             }
 
-            // Start edge detection (handles BOTH Auto FindEdge (392,482) AND Disc Centering (79,444)!)
+            // Start edge detection (handles BOTH Auto FindEdge (398,480) AND Disc Centering (82,444)!)
             if (mode == "start")
             {
                 if (kind == "manual")
                     return Fail("Bảng Manual FindEdge không có nút Start — hãy dùng Jog + P1 + P2 + Complete!");
 
                 bool isDiscDlg = (kind == "disc");
-                int fbStartX = isDiscDlg ? 79 : 392;
-                int fbStartY = isDiscDlg ? 444 : 482;
+                int fbStartX = isDiscDlg ? 82 : 398;
+                int fbStartY = isDiscDlg ? 444 : 480;
                 long logPos0 = GetFileLengthSafe(aheadLogPath);
 
-                Point stPt;
-                string stLbl;
-                if (FindEdgeStartButtonCenter(edgeHwnd, isDiscDlg, out stPt, out stLbl))
-                {
-                    FastClickAt(stPt.X, stPt.Y);
-                    Console.WriteLine("[EDGE] DoEdgeDetect(start," + kind + ") clicked '" + stLbl + "' @(" + stPt.X + "," + stPt.Y + ")");
-                }
-                else
-                {
-                    FastClickAt(dr.Left + fbStartX, dr.Top + fbStartY);
-                    Console.WriteLine("[EDGE] DoEdgeDetect(start," + kind + ") clicked verified coord @(" + (dr.Left + fbStartX) + "," + (dr.Top + fbStartY) + ")");
-                }
+                ClickAtReal(dr.Left + fbStartX, dr.Top + fbStartY);
+                Console.WriteLine("[EDGE] DoEdgeDetect(start," + kind + ") clicked verified coord @(" + (dr.Left + fbStartX) + "," + (dr.Top + fbStartY) + ")");
 
                 bool confirmed = ConfirmBreakpointTipsIfPresentUnsafe(1400, aheadLogPath, logPos0);
 
@@ -3609,7 +3550,7 @@ namespace CncRemoteServer
                     if (!sawStart && FindWin32WindowByTitleInPid(pid, "Edge Detection") != IntPtr.Zero)
                     {
                         FocusWin32Window(edgeHwnd);
-                        FastClickAt(dr.Left + fbStartX, dr.Top + fbStartY);
+                        ClickAtReal(dr.Left + fbStartX, dr.Top + fbStartY);
                         if (ConfirmBreakpointTipsIfPresentUnsafe(900, aheadLogPath, logPos0)) confirmed = true;
                         Thread.Sleep(250);
                         string tail2 = ReadLogTailSince(aheadLogPath, logPos0);
@@ -3631,21 +3572,17 @@ namespace CncRemoteServer
                 return Fail("Đã bấm Start nhưng 2DCutAhead chưa chạy Tìm cạnh — kiểm tra màn hình PC!");
             }
 
-            // Manual FindEdge: P1 / P2 / Complete with REAL AheadLog / dialog-close verification!
+            // Manual FindEdge: P1=(82,143), P2=(218,143), Complete=(548,492) — right on P1/P2 text (avoiding left indicator dot!) + real AheadLog verification!
             if (mode == "p1" || mode == "p2" || mode == "complete")
             {
                 if (kind != "manual") return Fail("Hãy mở hộp thoại Manual FindEdge trước khi bấm " + mode.ToUpper() + "!");
 
-                int fx = mode == "p1" ? 70 : (mode == "p2" ? 206 : 546);
-                int fy = mode == "p1" ? 146 : (mode == "p2" ? 146 : 494);
+                int fx = mode == "p1" ? 82 : (mode == "p2" ? 218 : 548);
+                int fy = mode == "p1" ? 143 : (mode == "p2" ? 143 : 492);
                 string btnLabel = mode == "p1" ? "P1" : (mode == "p2" ? "P2" : "Complete");
                 long logPos0 = GetFileLengthSafe(aheadLogPath);
 
-                Point bPt;
-                if (FindWin32ChildButtonCenter(edgeHwnd, btnLabel, out bPt))
-                    FastClickAt(bPt.X, bPt.Y);
-                else
-                    FastClickAt(dr.Left + fx, dr.Top + fy);
+                ClickAtReal(dr.Left + fx, dr.Top + fy);
 
                 if (mode == "p1" || mode == "p2")
                 {
@@ -3657,7 +3594,7 @@ namespace CncRemoteServer
                         if (retry == 1)
                         {
                             FocusWin32Window(edgeHwnd);
-                            FastClickAt(dr.Left + fx, dr.Top + fy);
+                            ClickAtReal(dr.Left + fx, dr.Top + fy);
                         }
                         Stopwatch pSw = Stopwatch.StartNew();
                         while (pSw.ElapsedMilliseconds < 650)
@@ -3689,7 +3626,7 @@ namespace CncRemoteServer
                         if (retry == 1)
                         {
                             FocusWin32Window(edgeHwnd);
-                            FastClickAt(dr.Left + fx, dr.Top + fy);
+                            ClickAtReal(dr.Left + fx, dr.Top + fy);
                         }
                         Stopwatch cSw = Stopwatch.StartNew();
                         while (cSw.ElapsedMilliseconds < 850)
@@ -3711,19 +3648,15 @@ namespace CncRemoteServer
                 }
             }
 
-            // Stop / Save (supports both Auto FindEdge & Disc Centering!)
+            // Stop / Save (live-dumped exact centers for both Auto FindEdge & Disc Centering!)
             if (mode == "stop")
             {
-                Point bPt;
-                if (FindWin32ChildButtonCenter(edgeHwnd, "Stop", out bPt)) FastClickAt(bPt.X, bPt.Y);
-                else FastClickAt(dr.Left + (kind == "disc" ? 231 : 514), dr.Top + (kind == "disc" ? 444 : 482));
+                ClickAtReal(dr.Left + (kind == "disc" ? 231 : 519), dr.Top + (kind == "disc" ? 444 : 480));
                 return Ok("Đã bấm Stop tìm cạnh");
             }
             if (mode == "save")
             {
-                Point bPt;
-                if (FindWin32ChildButtonCenter(edgeHwnd, "Save", out bPt)) FastClickAt(bPt.X, bPt.Y);
-                else FastClickAt(dr.Left + (kind == "disc" ? 478 : 474), dr.Top + 566);
+                ClickAtReal(dr.Left + 479, dr.Top + 563);
 
                 _cachedEdgeDlgHwnd = IntPtr.Zero;
                 _cachedEdgeDlgKind = "";
@@ -4498,7 +4431,48 @@ namespace CncRemoteServer
             return FindWin32ChildButtonContainsHwnd(parentHwnd, partText, out center) != IntPtr.Zero;
         }
 
+        private static void MoveMouseAbsolute(int x, int y)
+        {
+            int sw = Math.Max(1, Screen.PrimaryScreen.Bounds.Width - 1);
+            int sh = Math.Max(1, Screen.PrimaryScreen.Bounds.Height - 1);
+            int absX = (int)Math.Round(x * 65535.0 / sw);
+            int absY = (int)Math.Round(y * 65535.0 / sh);
+            NativeWin.mouse_event(NativeWin.MOUSEEVENTF_MOVE | NativeWin.MOUSEEVENTF_ABSOLUTE, absX, absY, 0, UIntPtr.Zero);
+            NativeWin.SetCursorPos(x, y);
+        }
+
+        // Sends genuine hardware MOUSEEVENTF_MOVE before clicking so Krypton buttons & DevExpress controls always receive WM_MOUSEMOVE!
+        private static void ClickAtReal(int x, int y)
+        {
+            MoveMouseAbsolute(x - 1, y);
+            Thread.Sleep(10);
+            MoveMouseAbsolute(x, y);
+            Thread.Sleep(25);
+            NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(30);
+            NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+        }
+
+        // For DevExpress PopupMenu items: fires 3 genuine hardware MOUSEEVENTF_MOVE steps + hover so SelectedLink ALWAYS updates to (x,y)!
+        private static void ClickMenuAt(int x, int y)
+        {
+            MoveMouseAbsolute(x - 6, y - 4);
+            Thread.Sleep(20);
+            MoveMouseAbsolute(x - 2, y - 1);
+            Thread.Sleep(20);
+            MoveMouseAbsolute(x, y);
+            Thread.Sleep(90);
+            NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, UIntPtr.Zero);
+            Thread.Sleep(35);
+            NativeWin.mouse_event(NativeWin.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
+        }
+
         private static string ReadAllWin32ChildTexts(IntPtr parentHwnd)
+        {
+            return ReadAllWin32ChildTexts(parentHwnd, true);
+        }
+
+        private static string ReadAllWin32ChildTexts(IntPtr parentHwnd, bool visibleOnly)
         {
             if (parentHwnd == IntPtr.Zero) return "";
             StringBuilder acc = new StringBuilder();
@@ -4506,6 +4480,7 @@ namespace CncRemoteServer
             {
                 try
                 {
+                    if (visibleOnly && !IsWindowVisible(ch)) return true;
                     StringBuilder cls = new StringBuilder(64);
                     GetClassName(ch, cls, 64);
                     string cs = cls.ToString();

@@ -161,18 +161,20 @@ namespace CncRemoteServer
 
         public const uint WM_SETTEXT = 0x000C;
         public const uint EM_SETSEL = 0x00B1;
+        public const uint MOUSEEVENTF_MOVE = 0x0001;
         public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
         public const uint MOUSEEVENTF_LEFTUP = 0x0004;
         public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
         public const uint MOUSEEVENTF_RIGHTUP = 0x0010;
         public const uint MOUSEEVENTF_WHEEL = 0x0800;
+        public const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
         public const uint KEYEVENTF_KEYUP = 0x0002;
         public const int SW_RESTORE = 9;
     }
 
     class Program
     {
-        public const string SERVER_VERSION = "1.8.2";
+        public const string SERVER_VERSION = "1.8.3";
 
         // Real-time AheadLog watcher flag: distinguishes true Pause vs Stopped/Editable BreakPoint (both report Modbus state=5!)
         static volatile bool _isStoppedEditable = true;
