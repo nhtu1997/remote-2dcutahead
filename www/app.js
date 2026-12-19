@@ -1,7 +1,8 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "1.9.0";
+  const APP_VERSION = "1.9.1";
+  const MIN_SERVER_VERSION = "1.9.0";
   const DEFAULT_PIN = "130397";
   const isAndroid = typeof window.AndroidBridge !== "undefined";
 
@@ -404,7 +405,7 @@
     if (data.version && $("lblServerVersion")) {
       $("lblServerVersion").textContent = "v" + data.version;
       if ($("serverVersionWarn")) {
-        $("serverVersionWarn").classList.toggle("hidden", String(data.version) === APP_VERSION);
+        $("serverVersionWarn").classList.toggle("hidden", compareVersions(String(data.version), MIN_SERVER_VERSION) >= 0);
       }
     }
     if (data.safeMove) {
@@ -504,7 +505,7 @@
     if (sp.ro) {
       const rx = Number(sp.ro.x).toFixed(2);
       const ry = Number(sp.ro.y).toFixed(2);
-      if ($("lblQuickRoCoords")) $("lblQuickRoCoords").textContent = `Về RO (${rx}, ${ry}) → Tự động Return Origin`;
+      if ($("lblQuickRoCoords")) $("lblQuickRoCoords").textContent = `Return Origin (${Number(sp.ro.x).toFixed(0)}, ${Number(sp.ro.y).toFixed(0)})`;
       if ($("lblModalRoCoords")) $("lblModalRoCoords").textContent = `X: ${rx} • Y: ${ry}`;
     }
   }

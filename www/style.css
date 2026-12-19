@@ -232,9 +232,8 @@ html, body {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  touch-action: none;
-  padding: clamp(5px, 0.8dvh, 10px) clamp(6px, 1.6vw, 14px);
-  gap: clamp(6px, 1dvh, 10px);
+  padding: clamp(4px, 0.7dvh, 10px) clamp(6px, 1.6vw, 14px);
+  gap: clamp(5px, 0.85dvh, 10px);
 }
 
 .card {
@@ -291,8 +290,8 @@ html, body {
 .pk {
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: clamp(10px, 2.2vw, 16px);
-  min-height: clamp(50px, 7.6dvh, 86px);
-  padding: clamp(4px, 0.65dvh, 8px) 3px;
+  min-height: clamp(46px, 7.0dvh, 82px);
+  padding: clamp(4px, 0.55dvh, 8px) 3px;
   color: #fff;
   font-weight: 700;
   font-size: clamp(12.5px, 3.2vw, 17px);
@@ -346,7 +345,7 @@ html, body {
   box-shadow: 0 0 16px #22d3ee;
 }
 .jog-section { margin-top: clamp(4px, 0.6dvh, 7px); }
-.pk-spacer { min-height: clamp(50px, 7.6dvh, 86px); }
+.pk-spacer { min-height: clamp(46px, 7.0dvh, 82px); }
 
 /* SCROLLABLE QUICK ACTIONS SECTION (ONLY THIS AREA SCROLLS ON TAB 1!) */
 .quick-cnc-strip {
@@ -359,42 +358,23 @@ html, body {
   width: 100%;
   max-width: min(100%, 640px);
   margin: 0 auto;
-  padding: clamp(8px, 1.2dvh, 13px);
+  padding: clamp(7px, 1dvh, 12px) clamp(8px, 1.6vw, 12px) clamp(10px, 1.4dvh, 14px);
 }
-.quick-cnc-grid2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: clamp(6px, 1.5vw, 10px); }
-.quick-cnc-grid2 .btn { padding: clamp(9px, 1.3dvh, 14px) 6px; font-size: clamp(12.5px, 3.1vw, 15.5px); line-height: 1.3; }
-.quick-cnc-grid2 small { font-size: clamp(10px, 2.4vw, 12px); color: var(--muted); font-weight: 500; }
+.quick-cnc-grid2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: clamp(6px, 1.4vw, 10px); }
+.quick-cnc-grid2 .btn { padding: clamp(8px, 1.15dvh, 13px) 6px; font-size: clamp(12.5px, 3.1vw, 15.5px); line-height: 1.28; }
+.quick-cnc-grid2 small { font-size: clamp(10px, 2.35vw, 12px); color: var(--muted); font-weight: 500; }
 .btn-calib-quick {
   background: #1a2c3d;
   border: 1px solid #38bdf8;
   color: #e0f2fe;
 }
 .btn-calib-quick small { color: #bae6fd !important; }
-.quick-action-wide {
-  margin-top: clamp(6px, 0.9dvh, 9px);
-  padding: clamp(8px, 1.15dvh, 13px) 10px;
-  font-size: clamp(12.5px, 3.1vw, 15.5px);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  line-height: 1.25;
-}
-.quick-action-wide small { font-size: clamp(10px, 2.4vw, 12px); color: var(--muted); font-weight: 500; }
 .btn-ro-main {
-  margin-top: clamp(6px, 0.9dvh, 9px);
   background: linear-gradient(135deg, #0f766e, #0284c7);
   border: 1px solid #38bdf8;
   color: #fff;
-  padding: clamp(9px, 1.2dvh, 13px) 10px;
-  font-size: clamp(12.5px, 3.1vw, 15.5px);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 2px;
-  line-height: 1.25;
 }
-.btn-ro-main small { font-size: clamp(10px, 2.4vw, 12px); color: #e0f2fe; font-weight: 500; }
+.btn-ro-main small { color: #e0f2fe !important; font-weight: 500; }
 .launch-banner {
   background: rgba(7, 89, 133, 0.95);
   border: 1px solid #38bdf8;
