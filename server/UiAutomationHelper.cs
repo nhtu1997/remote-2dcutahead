@@ -2345,15 +2345,15 @@ namespace CncRemoteServer
                             Console.WriteLine("[EDGE] Clicked live-verified Start button (" + modeKey + ") @(" + fx + "," + fy + ")");
                         }
 
-                        // Fast Win32 BreakPoint "Tips -> Yes" confirmation (up to 1.4s, early exit if EdgeDetect starts!)
-                        ConfirmBreakpointTipsIfPresentUnsafe(1400, aheadLogPath, logPos0);
+                        // Fast Win32 BreakPoint "Tips -> Yes" confirmation (catches BOTH 2DCutAhead PID AND csrss.exe DefaultDesktopOnly Tips!)
+                        ConfirmBreakpointTipsIfPresentUnsafe(2000, aheadLogPath, logPos0);
 
-                        // Self-verify from AheadLog: if 2DCutAhead hasn't logged EdgeDetect start within 700ms, retry dead-center Start coord once!
+                        // Self-verify from AheadLog: if 2DCutAhead hasn't logged EdgeDetect start within 800ms, check Tips again before retrying Start!
                         bool sawStartLog = false;
                         if (!string.IsNullOrEmpty(aheadLogPath))
                         {
                             Stopwatch verSw = Stopwatch.StartNew();
-                            while (verSw.ElapsedMilliseconds < 700)
+                            while (verSw.ElapsedMilliseconds < 800)
                             {
                                 string tNow = ReadLogTailSince(aheadLogPath, logPos0);
                                 if (tNow.IndexOf("Start auto EdgeDetect", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -2363,7 +2363,27 @@ namespace CncRemoteServer
                                     sawStartLog = true;
                                     break;
                                 }
+                                if (FindTipsDialogAnywhere(pid) != IntPtr.Zero)
+                                {
+                                    ConfirmBreakpointTipsIfPresentUnsafe(400, aheadLogPath, logPos0);
+                                }
                                 Thread.Sleep(50);
+                            }
+                            if (!sawStartLog)
+                            {
+                                // Always confirm any lingering BreakPoint Tips BEFORE clicking Edge Detection again!
+                                if (FindTipsDialogAnywhere(pid) != IntPtr.Zero)
+                                {
+                                    ConfirmBreakpointTipsIfPresentUnsafe(600, aheadLogPath, logPos0);
+                                    Thread.Sleep(350);
+                                    string tAfterTips = ReadLogTailSince(aheadLogPath, logPos0);
+                                    if (tAfterTips.IndexOf("Start auto EdgeDetect", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                        tAfterTips.IndexOf("Send start command to kernel", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                        tAfterTips.IndexOf("Cmd:cmdFindEdge", StringComparison.OrdinalIgnoreCase) >= 0)
+                                    {
+                                        sawStartLog = true;
+                                    }
+                                }
                             }
                             if (!sawStartLog)
                             {
@@ -2378,8 +2398,8 @@ namespace CncRemoteServer
                                         int ry = dr2.Top + fbStartY;
                                         ClickAtReal(rx, ry);
                                         Console.WriteLine("[EDGE] Retry click verified Start coord (" + modeKey + ") @(" + rx + "," + ry + ")");
-                                        ConfirmBreakpointTipsIfPresentUnsafe(1000, aheadLogPath, logPos0);
-                                        Thread.Sleep(250);
+                                        ConfirmBreakpointTipsIfPresentUnsafe(1400, aheadLogPath, logPos0);
+                                        Thread.Sleep(350);
                                         string tAfter = ReadLogTailSince(aheadLogPath, logPos0);
                                         if (tAfter.IndexOf("Start auto EdgeDetect", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                             tAfter.IndexOf("Send start command to kernel", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -2440,10 +2460,10 @@ namespace CncRemoteServer
                         return;
                     }
 
-                    // Catch any delayed BreakPoint Tips dialog during first 2.5s!
-                    if (sw.ElapsedMilliseconds < 2500 && FindWin32WindowByTitleInPid(pid, "Tips") != IntPtr.Zero)
+                    // Catch any delayed BreakPoint Tips dialog (including csrss.exe DefaultDesktopOnly!) during first 4s
+                    if (sw.ElapsedMilliseconds < 4000 && FindTipsDialogAnywhere(pid) != IntPtr.Zero)
                     {
-                        lock (UiLock) { ConfirmBreakpointTipsIfPresentUnsafe(250, aheadLogPath, logPos0); }
+                        lock (UiLock) { ConfirmBreakpointTipsIfPresentUnsafe(350, aheadLogPath, logPos0); }
                     }
 
                     if (sw.ElapsedMilliseconds > 1500)
@@ -2724,33 +2744,83 @@ namespace CncRemoteServer
             }
         }
 
+        // Finds 2DCutAhead "Tips" dialog whether owned by 2DCutAhead2.0.exe OR by csrss.exe!
+        // CRITICAL: EMUtils.EMMsg.Show() calls MessageBox.Show(..., MessageBoxOptions.DefaultDesktopOnly = 0x20000),
+        // which causes Windows to host the #32770 "Tips" dialog under csrss.exe (SYSTEM PID), NOT 2DCutAhead2.0.exe PID!
+        private static IntPtr FindTipsDialogAnywhere(int cutAheadPid)
+        {
+            IntPtr found = IntPtr.Zero;
+            EnumWindows(delegate(IntPtr h, IntPtr lp)
+            {
+                if (!IsWindowVisible(h)) return true;
+                int len = GetWindowTextLength(h);
+                if (len <= 0 || len > 32) return true;
+                StringBuilder sb = new StringBuilder(len + 1);
+                GetWindowText(h, sb, sb.Capacity);
+                string title = sb.ToString().Trim();
+                bool titleMatch =
+                    title.Equals("Tips", StringComparison.OrdinalIgnoreCase) ||
+                    title.Equals("提示", StringComparison.OrdinalIgnoreCase);
+                if (!titleMatch) return true;
+
+                uint wPid;
+                NativeWin.GetWindowThreadProcessId(h, out wPid);
+                if (cutAheadPid > 0 && (int)wPid == cutAheadPid)
+                {
+                    found = h;
+                    return false;
+                }
+
+                // Match standard Win32 #32770 MessageBox hosted by csrss.exe (MB_DEFAULT_DESKTOP_ONLY / MB_SERVICE_NOTIFICATION)
+                StringBuilder cls = new StringBuilder(64);
+                GetClassName(h, cls, 64);
+                if (cls.ToString() == "#32770")
+                {
+                    found = h;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+            return found;
+        }
+
         private static bool DismissTipsDialogIfPresent(int timeoutMs)
         {
-            IntPtr tipsHwnd = WaitWin32Window("Tips", timeoutMs, 35);
+            int pid = Get2DCutPid();
+            IntPtr tipsHwnd = IntPtr.Zero;
+            Stopwatch sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                tipsHwnd = FindTipsDialogAnywhere(pid);
+                if (tipsHwnd != IntPtr.Zero) break;
+                Thread.Sleep(35);
+            }
             if (tipsHwnd == IntPtr.Zero) return false;
             FocusWin32Window(tipsHwnd);
-            Point noPt;
-            if (FindWin32ChildButtonCenter(tipsHwnd, "No", out noPt))
-            {
-                FastClickAt(noPt.X, noPt.Y);
-                Thread.Sleep(150);
-                Console.WriteLine("[UI] Auto-dismissed 'Tips' dialog -> clicked Win32 No");
-                return true;
-            }
+            Thread.Sleep(30);
+
             IntPtr hNo = GetDlgItem(tipsHwnd, 7); // IDNO = 7
             NativeWin.RECT br;
             if (hNo != IntPtr.Zero && NativeWin.GetWindowRect(hNo, out br) && (br.Right - br.Left) > 10)
             {
-                FastClickAt((br.Left + br.Right) / 2, (br.Top + br.Bottom) / 2);
+                ClickAtReal((br.Left + br.Right) / 2, (br.Top + br.Bottom) / 2);
                 Thread.Sleep(150);
-                Console.WriteLine("[UI] Auto-dismissed 'Tips' dialog -> clicked IDNO");
+                Console.WriteLine("[UI] Auto-dismissed 'Tips' dialog -> hardware clicked IDNO");
+                return true;
+            }
+            Point noPt;
+            if (FindWin32ChildButtonCenter(tipsHwnd, "No", out noPt))
+            {
+                ClickAtReal(noPt.X, noPt.Y);
+                Thread.Sleep(150);
+                Console.WriteLine("[UI] Auto-dismissed 'Tips' dialog -> hardware clicked Win32 No");
                 return true;
             }
             NativeWin.RECT tr;
             if (NativeWin.GetWindowRect(tipsHwnd, out tr) && (tr.Right - tr.Left) > 100 && (tr.Bottom - tr.Top) > 80)
             {
                 int w = tr.Right - tr.Left;
-                FastClickAt(tr.Left + (int)(w * 0.85), tr.Bottom - 26);
+                ClickAtReal(tr.Left + (int)(w * 0.85), tr.Bottom - 26);
                 Thread.Sleep(150);
                 return true;
             }
@@ -2762,31 +2832,35 @@ namespace CncRemoteServer
             return ConfirmBreakpointTipsIfPresentUnsafe(timeoutMs, "", 0);
         }
 
-        // Rock-solid 3-stage Win32 "Yes" clicker for BreakPoint Tips dialog:
-        // 1) Direct BM_CLICK to Yes/IDYES HWND -> 2) Hardware ClickAtReal -> 3) Confirming Enter key
+        // Rock-solid Win32 "Yes" clicker for BreakPoint Tips dialog (works for BOTH 2DCutAhead PID AND csrss.exe DefaultDesktopOnly!):
+        // Hardware ClickAtReal on exact IDYES (6) rect works across UIPI from elevated Admin process -> retry -> Enter fallback
         private static bool ClickTipsYesUnsafe(IntPtr tipsHwnd, int pid, string tag)
         {
             if (tipsHwnd == IntPtr.Zero || !NativeWin.IsWindow(tipsHwnd)) return false;
 
-            FocusWin32Window(tipsHwnd);
-            Thread.Sleep(30);
+            uint ownerPid;
+            NativeWin.GetWindowThreadProcessId(tipsHwnd, out ownerPid);
+            bool isCsrssHosted = (pid > 0 && (int)ownerPid != pid);
 
             Point yesPt = Point.Empty;
-            IntPtr hYes = FindWin32ChildButtonHwnd(tipsHwnd, "Yes", out yesPt);
-            if (hYes == IntPtr.Zero)
-            {
-                hYes = GetDlgItem(tipsHwnd, 6); // IDYES = 6
-                if (hYes != IntPtr.Zero)
-                {
-                    NativeWin.RECT br;
-                    if (NativeWin.GetWindowRect(hYes, out br) && (br.Right - br.Left) > 10)
-                        yesPt = new Point((br.Left + br.Right) / 2, (br.Top + br.Bottom) / 2);
-                }
-            }
-
-            // Stage 1: Direct BM_CLICK message to Yes button HWND (instant, works even if cursor is elsewhere!)
+            IntPtr hYes = GetDlgItem(tipsHwnd, 6); // IDYES = 6 (exact standard #32770 Yes button!)
             if (hYes != IntPtr.Zero)
             {
+                NativeWin.RECT br;
+                if (NativeWin.GetWindowRect(hYes, out br) && (br.Right - br.Left) > 10)
+                    yesPt = new Point((br.Left + br.Right) / 2, (br.Top + br.Bottom) / 2);
+            }
+            if (yesPt == Point.Empty)
+            {
+                IntPtr foundBtn = FindWin32ChildButtonHwnd(tipsHwnd, "Yes", out yesPt);
+                if (hYes == IntPtr.Zero) hYes = foundBtn;
+            }
+
+            // Stage 1 (only when hosted in 2DCutAhead process, not csrss.exe SYSTEM): direct BM_CLICK
+            if (!isCsrssHosted && hYes != IntPtr.Zero)
+            {
+                FocusWin32Window(tipsHwnd);
+                Thread.Sleep(25);
                 try
                 {
                     UIntPtr bmRes;
@@ -2796,69 +2870,84 @@ namespace CncRemoteServer
                 catch { }
 
                 Stopwatch s1 = Stopwatch.StartNew();
-                while (s1.ElapsedMilliseconds < 160)
+                while (s1.ElapsedMilliseconds < 150)
                 {
                     Thread.Sleep(30);
-                    if (FindWin32WindowByTitleInPid(pid, "Tips") == IntPtr.Zero) return true;
+                    if (FindTipsDialogAnywhere(pid) == IntPtr.Zero) return true;
                 }
             }
 
-            // Stage 2: Hardware MOUSEEVENTF_MOVE | ABSOLUTE click on Yes button center (or verified 63% width, -26px bottom fallback)
-            IntPtr still = FindWin32WindowByTitleInPid(pid, "Tips");
-            if (still == IntPtr.Zero) return true;
+            // Stage 2: Hardware MOUSEEVENTF_MOVE | ABSOLUTE click on exact Yes button center (2 attempts — works 100% on csrss.exe DefaultDesktopOnly!)
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                IntPtr still = FindTipsDialogAnywhere(pid);
+                if (still == IntPtr.Zero) return true;
 
-            FocusWin32Window(still);
-            Thread.Sleep(25);
-            if (yesPt != Point.Empty && yesPt.X > 0 && yesPt.Y > 0)
-            {
-                ClickAtReal(yesPt.X, yesPt.Y);
-                Console.WriteLine("[" + tag + "] Hardware-clicked BreakPoint Tips Yes @(" + yesPt.X + "," + yesPt.Y + ")");
-            }
-            else
-            {
-                NativeWin.RECT tr;
-                if (NativeWin.GetWindowRect(still, out tr) && (tr.Right - tr.Left) > 100 && (tr.Bottom - tr.Top) > 80)
-                {
-                    int w = tr.Right - tr.Left;
-                    int fx = tr.Left + (int)(w * 0.63);
-                    int fy = tr.Bottom - 26;
-                    ClickAtReal(fx, fy);
-                    Console.WriteLine("[" + tag + "] Hardware-clicked BreakPoint Tips fallback Yes @(" + fx + "," + fy + ")");
-                }
-            }
-
-            Stopwatch s2 = Stopwatch.StartNew();
-            while (s2.ElapsedMilliseconds < 260)
-            {
+                FocusWin32Window(still);
                 Thread.Sleep(35);
-                if (FindWin32WindowByTitleInPid(pid, "Tips") == IntPtr.Zero) return true;
+
+                // Re-read Yes rect fresh in case dialog moved or focused
+                IntPtr hy = GetDlgItem(still, 6);
+                Point clickPt = yesPt;
+                if (hy != IntPtr.Zero)
+                {
+                    NativeWin.RECT br2;
+                    if (NativeWin.GetWindowRect(hy, out br2) && (br2.Right - br2.Left) > 10)
+                        clickPt = new Point((br2.Left + br2.Right) / 2, (br2.Top + br2.Bottom) / 2);
+                }
+
+                if (clickPt != Point.Empty && clickPt.X > 0 && clickPt.Y > 0)
+                {
+                    ClickAtReal(clickPt.X, clickPt.Y);
+                    Console.WriteLine("[" + tag + "] Hardware-clicked BreakPoint Tips Yes @(" + clickPt.X + "," + clickPt.Y + ") csrss=" + isCsrssHosted + " try=" + (attempt + 1));
+                }
+                else
+                {
+                    NativeWin.RECT tr;
+                    if (NativeWin.GetWindowRect(still, out tr) && (tr.Right - tr.Left) > 100 && (tr.Bottom - tr.Top) > 80)
+                    {
+                        int w = tr.Right - tr.Left;
+                        int fx = tr.Left + (int)(w * 0.63);
+                        int fy = tr.Bottom - 26;
+                        ClickAtReal(fx, fy);
+                        Console.WriteLine("[" + tag + "] Hardware-clicked BreakPoint Tips fallback Yes @(" + fx + "," + fy + ")");
+                    }
+                }
+
+                Stopwatch s2 = Stopwatch.StartNew();
+                while (s2.ElapsedMilliseconds < 240)
+                {
+                    Thread.Sleep(35);
+                    if (FindTipsDialogAnywhere(pid) == IntPtr.Zero) return true;
+                }
             }
 
-            // Stage 3: Confirming Enter key (Yes is default focused button on BreakPoint Tips!)
-            still = FindWin32WindowByTitleInPid(pid, "Tips");
-            if (still == IntPtr.Zero) return true;
-            FocusWin32Window(still);
+            // Stage 3: Confirming Enter / 'Y' accelerator key (Yes is default Button1 on BreakPoint Tips!)
+            IntPtr finalStill = FindTipsDialogAnywhere(pid);
+            if (finalStill == IntPtr.Zero) return true;
+            FocusWin32Window(finalStill);
+            Thread.Sleep(25);
             PressKey(0x0D);
             Console.WriteLine("[" + tag + "] Sent confirming Enter to close BreakPoint Tips");
 
             Stopwatch s3 = Stopwatch.StartNew();
-            while (s3.ElapsedMilliseconds < 280)
+            while (s3.ElapsedMilliseconds < 260)
             {
                 Thread.Sleep(35);
-                if (FindWin32WindowByTitleInPid(pid, "Tips") == IntPtr.Zero) return true;
+                if (FindTipsDialogAnywhere(pid) == IntPtr.Zero) return true;
             }
-            return FindWin32WindowByTitleInPid(pid, "Tips") == IntPtr.Zero;
+            return FindTipsDialogAnywhere(pid) == IntPtr.Zero;
         }
 
         // Always-on background watcher (~0.1ms poll when idle, zero lock contention during Jog!)
-        // Automatically confirms ONLY genuine BreakPoint "Current breakpoint info will be delete... [Yes][No]" Tips dialogs!
+        // Automatically confirms ONLY genuine BreakPoint "Current breakpoint info will be delete... [Yes][No]" Tips dialogs (including csrss.exe DefaultDesktopOnly!)
         public static bool TryAutoConfirmBreakpointTipsBackground()
         {
             if (_activeHoldKey >= 0 || _modalEdgeJogHeld) return false;
             int pid = Get2DCutPid();
             if (pid <= 0) return false;
 
-            IntPtr probe = FindWin32WindowByTitleInPid(pid, "Tips");
+            IntPtr probe = FindTipsDialogAnywhere(pid);
             if (probe == IntPtr.Zero)
             {
                 if (_bgTipsFailHwnd != IntPtr.Zero) { _bgTipsFailHwnd = IntPtr.Zero; _bgTipsFailCount = 0; }
@@ -2873,7 +2962,7 @@ namespace CncRemoteServer
                 if (!lockTaken) return false;
                 if (_activeHoldKey >= 0 || _modalEdgeJogHeld) return false;
 
-                IntPtr tipsHwnd = FindWin32WindowByTitleInPid(pid, "Tips");
+                IntPtr tipsHwnd = FindTipsDialogAnywhere(pid);
                 if (tipsHwnd == IntPtr.Zero) return false;
 
                 string txt = ReadAllDialogTextsCombined(tipsHwnd);
@@ -2919,7 +3008,7 @@ namespace CncRemoteServer
             }
         }
 
-        // Fast 0.1ms Win32 detector: reliably auto-clicks "Yes" on BreakPoint clear Tips dialog after Start / Edge Detection / Frame / DryRun!
+        // Fast 0.1ms Win32 detector: reliably auto-clicks "Yes" on BreakPoint clear Tips dialog (including csrss.exe DefaultDesktopOnly!)
         private static bool ConfirmBreakpointTipsIfPresentUnsafe(int timeoutMs, string aheadLogPath, long logPos0)
         {
             int pid = Get2DCutPid();
@@ -2927,11 +3016,11 @@ namespace CncRemoteServer
             Stopwatch sw = Stopwatch.StartNew();
             while (sw.ElapsedMilliseconds < timeoutMs)
             {
-                tipsHwnd = FindWin32WindowByTitleInPid(pid, "Tips");
+                tipsHwnd = FindTipsDialogAnywhere(pid);
                 if (tipsHwnd != IntPtr.Zero) break;
 
                 // Smart early exit when no BreakPoint exists and 2DCutAhead has already started executing!
-                if (sw.ElapsedMilliseconds >= 220 && !string.IsNullOrEmpty(aheadLogPath))
+                if (sw.ElapsedMilliseconds >= 260 && !string.IsNullOrEmpty(aheadLogPath))
                 {
                     string tail = ReadLogTailSince(aheadLogPath, logPos0);
                     if (tail.IndexOf("Send start command to kernel", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -3694,14 +3783,14 @@ namespace CncRemoteServer
                 ClickAtReal(dr.Left + fbStartX, dr.Top + fbStartY);
                 Console.WriteLine("[EDGE] DoEdgeDetect(start," + kind + ") clicked verified coord @(" + (dr.Left + fbStartX) + "," + (dr.Top + fbStartY) + ")");
 
-                bool confirmed = ConfirmBreakpointTipsIfPresentUnsafe(1400, aheadLogPath, logPos0);
+                bool confirmed = ConfirmBreakpointTipsIfPresentUnsafe(2000, aheadLogPath, logPos0);
 
-                // Verify real start in AheadLog (retry dead-center coord once if missed!)
+                // Verify real start in AheadLog (always check for lingering csrss/2DCutAhead Tips before retrying Start!)
                 bool sawStart = string.IsNullOrEmpty(aheadLogPath);
                 if (!sawStart)
                 {
                     Stopwatch vSw = Stopwatch.StartNew();
-                    while (vSw.ElapsedMilliseconds < 700)
+                    while (vSw.ElapsedMilliseconds < 800)
                     {
                         string tail = ReadLogTailSince(aheadLogPath, logPos0);
                         if (tail.IndexOf("Start auto EdgeDetect", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -3711,14 +3800,28 @@ namespace CncRemoteServer
                             sawStart = true;
                             break;
                         }
+                        if (FindTipsDialogAnywhere(pid) != IntPtr.Zero)
+                        {
+                            if (ConfirmBreakpointTipsIfPresentUnsafe(400, aheadLogPath, logPos0)) confirmed = true;
+                        }
                         Thread.Sleep(45);
+                    }
+                    if (!sawStart && FindTipsDialogAnywhere(pid) != IntPtr.Zero)
+                    {
+                        if (ConfirmBreakpointTipsIfPresentUnsafe(600, aheadLogPath, logPos0)) confirmed = true;
+                        Thread.Sleep(350);
+                        string tailT = ReadLogTailSince(aheadLogPath, logPos0);
+                        if (tailT.IndexOf("Start auto EdgeDetect", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            tailT.IndexOf("Send start command to kernel", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                            tailT.IndexOf("Cmd:cmdFindEdge", StringComparison.OrdinalIgnoreCase) >= 0)
+                            sawStart = true;
                     }
                     if (!sawStart && FindWin32WindowByTitleInPid(pid, "Edge Detection") != IntPtr.Zero)
                     {
                         FocusWin32Window(edgeHwnd);
                         ClickAtReal(dr.Left + fbStartX, dr.Top + fbStartY);
-                        if (ConfirmBreakpointTipsIfPresentUnsafe(900, aheadLogPath, logPos0)) confirmed = true;
-                        Thread.Sleep(250);
+                        if (ConfirmBreakpointTipsIfPresentUnsafe(1400, aheadLogPath, logPos0)) confirmed = true;
+                        Thread.Sleep(350);
                         string tail2 = ReadLogTailSince(aheadLogPath, logPos0);
                         if (tail2.IndexOf("Start auto EdgeDetect", StringComparison.OrdinalIgnoreCase) >= 0 ||
                             tail2.IndexOf("Send start command to kernel", StringComparison.OrdinalIgnoreCase) >= 0 ||

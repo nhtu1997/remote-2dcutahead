@@ -369,12 +369,29 @@ html, body {
   color: #e0f2fe;
 }
 .btn-calib-quick small { color: #bae6fd !important; }
+.btn-zref-quick {
+  background: #1e293b;
+  border: 1px solid #818cf8;
+  color: #e0e7ff;
+}
+.btn-zref-quick small { color: #c7d2fe !important; }
 .btn-ro-main {
   background: linear-gradient(135deg, #0f766e, #0284c7);
   border: 1px solid #38bdf8;
   color: #fff;
 }
 .btn-ro-main small { color: #e0f2fe !important; font-weight: 500; }
+.quick-ro-wide {
+  margin-top: clamp(6px, 0.85dvh, 9px);
+  padding: clamp(7px, 1.0dvh, 12px) 10px;
+  font-size: clamp(12.5px, 3.1vw, 15.5px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  line-height: 1.25;
+}
+.quick-ro-wide small { font-size: clamp(10px, 2.35vw, 12px); }
 .launch-banner {
   background: rgba(7, 89, 133, 0.95);
   border: 1px solid #38bdf8;
