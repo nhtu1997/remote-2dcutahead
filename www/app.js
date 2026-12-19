@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "1.7.0";
+  const APP_VERSION = "1.8.0";
   const DEFAULT_PIN = "130397";
   const isAndroid = typeof window.AndroidBridge !== "undefined";
 
@@ -403,6 +403,84 @@
     }
     if (data.safeMove) {
       renderSafeMoveBanner(data.safeMove);
+    }
+    if (data.verifiedSteps) {
+      renderVerifiedSteps(data.verifiedSteps);
+    }
+    if (data.lastVerified) {
+      renderVerifiedBanner(data.lastVerified);
+    }
+  }
+
+  let _lastVerifiedStepsSig = "";
+  let _lastSeenVerifiedKey = "";
+
+  function renderVerifiedBanner(lv) {
+    const banner = $("verifiedBanner");
+    if (!banner) return;
+    const msg = (lv && lv.message) ? String(lv.message).trim() : "";
+    const level = (lv && lv.level) ? String(lv.level) : "ok";
+    if (!msg) {
+      banner.classList.add("hidden");
+      return;
+    }
+    const isFail = level === "fail";
+    banner.classList.remove("hidden");
+    banner.classList.toggle("fail", isFail);
+    $("verifiedBannerIcon").textContent = isFail ? "❌" : "✅";
+    $("verifiedBannerMsg").textContent = msg;
+
+    const sig = level + "|" + msg;
+    if (sig !== _lastSeenVerifiedKey) {
+      _lastSeenVerifiedKey = sig;
+      if (isFail) haptic(90);
+      else haptic(25);
+    }
+  }
+
+  function renderVerifiedSteps(steps) {
+    const list = $("verifiedStepsList");
+    if (!list || !Array.isArray(steps)) return;
+    const sig = JSON.stringify(steps);
+    if (sig === _lastVerifiedStepsSig) return;
+    _lastVerifiedStepsSig = sig;
+
+    let okCount = 0;
+    list.innerHTML = "";
+    steps.forEach((s) => {
+      const st = s.status || "idle";
+      if (st === "ok") okCount++;
+      const icon = st === "ok" ? "✅" : st === "running" ? "⏳" : st === "fail" ? "❌" : "⚪";
+      const item = document.createElement("div");
+      item.className = "vstep-item " + st;
+      item.innerHTML =
+        '<span class="vstep-icon">' + icon + '</span>' +
+        '<div class="vstep-body">' +
+          '<div class="vstep-top">' +
+            '<span class="vstep-title">' + escapeHtml(s.label || s.key || "") + '</span>' +
+            '<span class="vstep-time">' + escapeHtml(s.time || "") + '</span>' +
+          '</div>' +
+          '<div class="vstep-detail">' + escapeHtml(s.detail || "Chưa thực hiện") + '</div>' +
+        '</div>';
+      list.appendChild(item);
+    });
+    if ($("verifiedCountBadge")) {
+      $("verifiedCountBadge").textContent = okCount + "/" + steps.length;
+    }
+  }
+
+  async function resetVerifiedSteps() {
+    haptic(25);
+    try {
+      const r = await apiJson("/api/steps/reset", {});
+      if (r && r.ok) {
+        _lastVerifiedStepsSig = "";
+        _lastSeenVerifiedKey = "";
+        showToast("🔄 Đã đặt lại bảng xác nhận cho tấm cắt mới!");
+        pollStatus();
+      }
+    } catch (e) {
+      showToast("❌ Lỗi đặt lại: " + e.message);
     }
   }
 
@@ -1893,6 +1971,11 @@
     $("btnLogout").onclick = () => logout(false);
     $("btnUseLan").onclick = () => switchServer($("cfgLanUrl").value.trim());
     $("btnUseTailscale").onclick = () => switchServer($("cfgTailscaleUrl").value.trim());
+    if ($("btnResetSteps")) $("btnResetSteps").onclick = resetVerifiedSteps;
+    if ($("verifiedBanner")) $("verifiedBanner").onclick = () => {
+      const navAlerts = document.querySelector('.nav-btn[data-tab="alerts"]');
+      if (navAlerts) navAlerts.click();
+    };
   }
 
   function switchServer(newUrl) {

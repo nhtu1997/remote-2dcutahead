@@ -172,12 +172,114 @@ namespace CncRemoteServer
 
     class Program
     {
-        public const string SERVER_VERSION = "1.7.0";
+        public const string SERVER_VERSION = "1.8.0";
 
         // Real-time AheadLog watcher flag: distinguishes true Pause vs Stopped/Editable BreakPoint (both report Modbus state=5!)
         static volatile bool _isStoppedEditable = true;
         static DateTime _last2DCutCheckUtc = DateTime.MinValue;
         static volatile bool _cached2DCutRunning = false;
+
+        // ==================== REAL VERIFIED STEP TRACKER (Backed by actual 2DCutAhead2.0 proof!) ====================
+        public class VerifiedStep
+        {
+            public string key;
+            public string label;
+            public string status;  // idle, running, ok, fail
+            public string detail;
+            public string time;
+        }
+
+        static readonly object StepsLock = new object();
+        static readonly List<VerifiedStep> VerifiedSteps = new List<VerifiedStep>
+        {
+            new VerifiedStep { key = "origin",  label = "1. Về gốc máy (Return Origin)",  status = "idle", detail = "Chưa thực hiện", time = "" },
+            new VerifiedStep { key = "calib",   label = "2. Cân chỉnh đầu cắt (CAP Calib)", status = "idle", detail = "Chưa thực hiện", time = "" },
+            new VerifiedStep { key = "drawing", label = "3. Tạo / Nạp bản vẽ cắt",          status = "idle", detail = "Chưa thực hiện", time = "" },
+            new VerifiedStep { key = "sort",    label = "4. Sắp xếp cắt lỗ nhỏ trước",      status = "idle", detail = "Chưa thực hiện", time = "" },
+            new VerifiedStep { key = "zeroref", label = "5. Chọn gốc Zero Ref",             status = "idle", detail = "Chưa thực hiện", time = "" },
+            new VerifiedStep { key = "scale",   label = "6. Scale / Xoay bản vẽ",           status = "idle", detail = "Chưa thực hiện", time = "" },
+            new VerifiedStep { key = "steel",   label = "7. Nạp thông số cắt thép",         status = "idle", detail = "Chưa thực hiện", time = "" },
+            new VerifiedStep { key = "edge",    label = "8. Tìm cạnh (Edge Detection)",     status = "idle", detail = "Chưa thực hiện", time = "" },
+            new VerifiedStep { key = "cut",     label = "9. Chạy cắt (Start / Hoàn tất)",   status = "idle", detail = "Chưa thực hiện", time = "" }
+        };
+        static string _lastVerifiedBanner = "";
+        static string _lastVerifiedLevel = "info";
+        static DateTime _lastVerifiedUtc = DateTime.MinValue;
+
+        public static void ReportVerifiedStep(string key, string status, string detail)
+        {
+            string nowStr = DateTime.Now.ToString("HH:mm:ss");
+            lock (StepsLock)
+            {
+                for (int i = 0; i < VerifiedSteps.Count; i++)
+                {
+                    if (VerifiedSteps[i].key == key)
+                    {
+                        VerifiedSteps[i].status = status;
+                        VerifiedSteps[i].detail = detail;
+                        VerifiedSteps[i].time = nowStr;
+                        break;
+                    }
+                }
+                if (status == "ok" || status == "fail" || (key == "cut" && status == "running"))
+                {
+                    _lastVerifiedBanner = detail;
+                    _lastVerifiedLevel = (status == "fail") ? "fail" : "ok";
+                    _lastVerifiedUtc = DateTime.UtcNow;
+                }
+            }
+            Console.WriteLine("[STEP-VERIFY][" + key + "][" + status.ToUpper() + "] " + detail);
+        }
+
+        public static void ResetVerifiedSteps()
+        {
+            lock (StepsLock)
+            {
+                for (int i = 0; i < VerifiedSteps.Count; i++)
+                {
+                    VerifiedSteps[i].status = "idle";
+                    VerifiedSteps[i].detail = "Chưa thực hiện";
+                    VerifiedSteps[i].time = "";
+                }
+                _lastVerifiedBanner = "";
+                _lastVerifiedLevel = "info";
+            }
+        }
+
+        static List<Dictionary<string, object>> GetVerifiedStepsCopy()
+        {
+            List<Dictionary<string, object>> list = new List<Dictionary<string, object>>();
+            lock (StepsLock)
+            {
+                for (int i = 0; i < VerifiedSteps.Count; i++)
+                {
+                    VerifiedStep s = VerifiedSteps[i];
+                    list.Add(new Dictionary<string, object>
+                    {
+                        { "key", s.key },
+                        { "label", s.label },
+                        { "status", s.status },
+                        { "detail", s.detail },
+                        { "time", s.time }
+                    });
+                }
+            }
+            return list;
+        }
+
+        static Dictionary<string, object> GetLastVerifiedReport()
+        {
+            lock (StepsLock)
+            {
+                string msg = _lastVerifiedBanner;
+                if (!string.IsNullOrEmpty(msg) && (DateTime.UtcNow - _lastVerifiedUtc).TotalSeconds > 20) msg = "";
+                return new Dictionary<string, object>
+                {
+                    { "message", msg },
+                    { "level", _lastVerifiedLevel }
+                };
+            }
+        }
 
         static string BaseDir;
         static string WwwDir;
@@ -1231,7 +1333,9 @@ namespace CncRemoteServer
         }
 
         // ==================== AHEADLOG REALTIME STATE TRACKER (0% CPU TAIL) ====================
-        static void ProcessAheadLogLineForState(string line)
+        static string _lastImportedSteelName = "";
+
+        static void ProcessAheadLogLineForState(string line, bool isLive)
         {
             if (string.IsNullOrEmpty(line)) return;
             if (line.IndexOf("Nesting in Editable mode!", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -1246,6 +1350,49 @@ namespace CncRemoteServer
                      line.IndexOf("Nesting in Read-only mode!", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 _isStoppedEditable = false;
+            }
+
+            if (!isLive) return;
+
+            // Real-time passive verification from 2DCutAhead2.0's own internal logs (works even when operated on PC/remote!)
+            int impIdx = line.IndexOf("Imported process parameters", StringComparison.OrdinalIgnoreCase);
+            if (impIdx >= 0)
+            {
+                string rawPath = line.Substring(impIdx + 27).Trim();
+                _lastImportedSteelName = Path.GetFileNameWithoutExtension(rawPath);
+                ReportVerifiedStep("steel", "running", "Đang lưu thông số: " + _lastImportedSteelName + "...");
+            }
+            else if (line.IndexOf("Save process parameters succeeded", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                string nm = string.IsNullOrEmpty(_lastImportedSteelName) ? "thông số cắt" : _lastImportedSteelName;
+                ReportVerifiedStep("steel", "ok", "2DCutAhead xác nhận đã lưu: " + nm);
+            }
+            else if (line.IndexOf("The angles calculated by edge seeking", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                int pos = line.IndexOf("positions are:", StringComparison.OrdinalIgnoreCase);
+                string info = (pos >= 0) ? line.Substring(pos + 14).Trim() : "";
+                ReportVerifiedStep("edge", "ok", "2DCutAhead xác nhận Tìm cạnh tự động đạt (" + info + ")");
+            }
+            else if (line.IndexOf("Angle obtained by", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                     line.IndexOf("EdgeDetect", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                int pos = line.LastIndexOf("is:", StringComparison.OrdinalIgnoreCase);
+                string ang = (pos >= 0) ? line.Substring(pos + 3).Trim() : "";
+                ReportVerifiedStep("edge", "ok", "2DCutAhead xác nhận Tìm cạnh tay đạt (Góc: " + ang + "°)");
+            }
+            else if (line.IndexOf("Send start command to kernel", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                     line.IndexOf("EdgeDetect", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                TelemetrySnapshot cur = GetTelemetryCopy();
+                if (cur == null || cur.mode != 5)
+                    ReportVerifiedStep("cut", "running", "2DCutAhead đã gửi lệnh chạy tới bộ điều khiển CNC!");
+            }
+            else if (line.IndexOf("Cutting file:", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                     line.IndexOf("Cutting time:", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                int pos = line.IndexOf("Cutting file:", StringComparison.OrdinalIgnoreCase);
+                string summary = line.Substring(pos).Trim();
+                ReportVerifiedStep("cut", "ok", "Hoàn tất cắt! " + summary);
             }
         }
 
@@ -1271,7 +1418,7 @@ namespace CncRemoteServer
                                 {
                                     if (start > 0) sr.ReadLine();
                                     string l;
-                                    while ((l = sr.ReadLine()) != null) ProcessAheadLogLineForState(l);
+                                    while ((l = sr.ReadLine()) != null) ProcessAheadLogLineForState(l, false);
                                 }
                                 lastPos = len;
                                 initialized = true;
@@ -1285,7 +1432,7 @@ namespace CncRemoteServer
                                     using (StreamReader sr = new StreamReader(fs, Encoding.UTF8))
                                     {
                                         string l;
-                                        while ((l = sr.ReadLine()) != null) ProcessAheadLogLineForState(l);
+                                        while ((l = sr.ReadLine()) != null) ProcessAheadLogLineForState(l, true);
                                     }
                                     lastPos = len;
                                 }
@@ -1294,7 +1441,7 @@ namespace CncRemoteServer
                     }
                 }
                 catch { }
-                Thread.Sleep(200);
+                Thread.Sleep(150);
             }
         }
 
@@ -1401,6 +1548,8 @@ namespace CncRemoteServer
             outObj["version"] = SERVER_VERSION;
             outObj["safeMove"] = UiBot.GetSafeMoveState();
             outObj["safePoints"] = BuildSafePointsDict();
+            outObj["verifiedSteps"] = GetVerifiedStepsCopy();
+            outObj["lastVerified"] = GetLastVerifiedReport();
             outObj["useOpcUa"] = Config.useOpcUa;
             outObj["opcUaConnected"] = OpcUaBridge.IsConnected;
             return outObj;
@@ -1706,6 +1855,13 @@ namespace CncRemoteServer
                 {
                     lock (AlertLock) { Alerts.Clear(); }
                     WriteJson(res, new Dictionary<string, object> { { "ok", true } });
+                    return;
+                }
+
+                if (path == "/api/steps/reset" && req.HttpMethod == "POST")
+                {
+                    ResetVerifiedSteps();
+                    WriteJson(res, new Dictionary<string, object> { { "ok", true }, { "message", "Đã đặt lại danh sách bước cho tấm mới!" } });
                     return;
                 }
 

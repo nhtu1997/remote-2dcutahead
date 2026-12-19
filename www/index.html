@@ -76,6 +76,13 @@
         <button id="btnBannerLaunch2D" class="btn-launch-2d">▶ Mở ngay</button>
       </div>
 
+      <!-- REAL VERIFIED STAGE RESULT BANNER (Read from 2DCutAhead2.0) -->
+      <div id="verifiedBanner" class="verified-banner hidden" title="Bấm để xem bảng xác nhận từng giai đoạn">
+        <span id="verifiedBannerIcon">✅</span>
+        <span id="verifiedBannerMsg" class="verified-banner-msg"></span>
+        <span class="verified-banner-link">Quy trình &rsaquo;</span>
+      </div>
+
       <!-- COMPACT COORDINATES BAR -->
       <div class="coord-grid">
         <div class="coord-box"><span class="coord-lbl">X</span><span id="valX" class="coord-num">0.000</span></div>
@@ -295,8 +302,19 @@
         </div>
       </section>
 
-      <!-- TAB 4: ALERTS & LOGS -->
+      <!-- TAB 4: ALERTS, VERIFIED STAGES & LOGS -->
       <section id="tab-alerts" class="tab-page">
+        <div class="card">
+          <div class="card-header-row">
+            <span class="card-title">📋 Xác nhận từng giai đoạn <span id="verifiedCountBadge" class="badge">0/9</span></span>
+            <button id="btnResetSteps" class="btn btn-secondary btn-sm">🔄 Tấm mới</button>
+          </div>
+          <div class="info-note" style="margin-top:0;margin-bottom:8px;">
+            Chỉ báo <strong>✅ Đạt</strong> khi nhận được xác nhận thật từ 2DCutAhead2.0 (AheadLog, hộp thoại, trạng thái máy) — nền tảng cho chế độ hướng dẫn từng bước.
+          </div>
+          <div id="verifiedStepsList" class="vsteps-list"></div>
+        </div>
+
         <div class="card">
           <div class="card-header-row">
             <span class="card-title">Cảnh báo &amp; Sự kiện máy CNC</span>
@@ -434,7 +452,7 @@
         <div class="card">
           <div class="card-title">Cập nhật App Android từ GitHub</div>
           <div class="info-note">
-            Phiên bản hiện tại: <strong id="lblAppVersion">v1.7.0</strong>
+            Phiên bản hiện tại: <strong id="lblAppVersion">v1.8.0</strong>
             <span id="lblPlatformTag" class="badge">Web</span>
           </div>
           <div class="form-group">

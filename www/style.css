@@ -771,3 +771,99 @@ input:focus { outline: none; border-color: var(--primary); }
 .modal-box h3 { margin: 0 0 8px; font-size: 16px; }
 .modal-box p { margin: 0 0 16px; color: var(--muted); font-size: 13px; line-height: 1.5; }
 .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* REAL VERIFIED STAGE BANNER & 9-STEP CHECKLIST (v1.8.0) */
+.verified-banner {
+  margin-top: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  border: 1px solid rgba(34, 197, 94, 0.55);
+  background: rgba(22, 163, 74, 0.16);
+  color: #dcfce7;
+}
+.verified-banner.fail {
+  border-color: rgba(239, 68, 68, 0.65);
+  background: rgba(220, 38, 38, 0.22);
+  color: #fee2e2;
+}
+.verified-banner-msg {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+.verified-banner-link {
+  font-size: 11px;
+  font-weight: 700;
+  opacity: 0.9;
+  flex-shrink: 0;
+}
+.vsteps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.vstep-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(15, 23, 42, 0.55);
+  border: 1px solid var(--border);
+}
+.vstep-item.ok {
+  border-color: rgba(34, 197, 94, 0.45);
+  background: rgba(22, 163, 74, 0.12);
+}
+.vstep-item.running {
+  border-color: rgba(59, 130, 246, 0.55);
+  background: rgba(37, 99, 235, 0.15);
+}
+.vstep-item.fail {
+  border-color: rgba(239, 68, 68, 0.6);
+  background: rgba(220, 38, 38, 0.16);
+}
+.vstep-icon {
+  font-size: 15px;
+  line-height: 1.25;
+  flex-shrink: 0;
+}
+.vstep-body {
+  flex: 1;
+  min-width: 0;
+}
+.vstep-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+.vstep-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+.vstep-time {
+  font-size: 11px;
+  color: var(--muted);
+  font-family: monospace;
+  flex-shrink: 0;
+}
+.vstep-detail {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+  line-height: 1.35;
+  word-break: break-word;
+}
+.vstep-item.ok .vstep-detail { color: #bbf7d0; }
+.vstep-item.running .vstep-detail { color: #bfdbfe; }
+.vstep-item.fail .vstep-detail { color: #fecaca; }
