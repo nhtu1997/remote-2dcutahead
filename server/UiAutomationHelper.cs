@@ -71,6 +71,10 @@ namespace CncRemoteServer
         [DllImport("user32.dll")]
         private static extern IntPtr GetDlgItem(IntPtr hDlg, int nIDDlgItem);
 
+        [DllImport("user32.dll")]
+        private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+        private const int GWL_STYLE = -16;
+
         [DllImport("user32.dll", CharSet = CharSet.Auto, SetLastError = true)]
         private static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, StringBuilder lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
 
@@ -2201,21 +2205,63 @@ namespace CncRemoteServer
                                 catch { }
                             }
 
-                            // Click "Start edge detection" via fast Win32 button lookup
+                            // Click the yellow "Start  edge detection" button (skipping RadioButtons & disabled "Save/Locate start point"!)
                             Point stPt;
-                            if (FindWin32ChildButtonContainsCenter(edgeHwnd, "Start edge", out stPt) ||
-                                FindWin32ChildButtonContainsCenter(edgeHwnd, "Start", out stPt))
+                            string stLbl;
+                            if (FindEdgeStartButtonCenter(edgeHwnd, isDisc, out stPt, out stLbl))
                             {
                                 FastClickAt(stPt.X, stPt.Y);
+                                Console.WriteLine("[EDGE] Clicked Start button '" + stLbl + "' @(" + stPt.X + "," + stPt.Y + ")");
                             }
                             else
                             {
                                 NativeWin.RECT dr;
                                 if (NativeWin.GetWindowRect(edgeHwnd, out dr))
-                                    FastClickAt(dr.Left + (isDisc ? 98 : 382), dr.Top + (isDisc ? 435 : 485));
+                                {
+                                    int fx = dr.Left + (isDisc ? 98 : 395);
+                                    int fy = dr.Top + (isDisc ? 435 : 472);
+                                    FastClickAt(fx, fy);
+                                    Console.WriteLine("[EDGE] Clicked fallback Start coord @(" + fx + "," + fy + ")");
+                                }
                             }
                             // Fast Win32 BreakPoint "Tips -> Yes" confirmation (up to 1.4s, early exit if EdgeDetect starts!)
                             ConfirmBreakpointTipsIfPresentUnsafe(1400, aheadLogPath, logPos0);
+
+                            // Self-verify: if 2DCutAhead hasn't logged EdgeDetect start within 700ms and dialog is still open, retry dead-center yellow button once!
+                            if (!string.IsNullOrEmpty(aheadLogPath))
+                            {
+                                bool sawStartLog = false;
+                                Stopwatch verSw = Stopwatch.StartNew();
+                                while (verSw.ElapsedMilliseconds < 700)
+                                {
+                                    string tNow = ReadLogTailSince(aheadLogPath, logPos0);
+                                    if (tNow.IndexOf("Start auto EdgeDetect", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                        tNow.IndexOf("Send start command to kernel", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                        tNow.IndexOf("Cmd:cmdFindEdge", StringComparison.OrdinalIgnoreCase) >= 0)
+                                    {
+                                        sawStartLog = true;
+                                        break;
+                                    }
+                                    Thread.Sleep(50);
+                                }
+                                if (!sawStartLog)
+                                {
+                                    IntPtr retryHwnd = FindWin32WindowByTitleInPid(pid, "Edge Detection");
+                                    if (retryHwnd != IntPtr.Zero)
+                                    {
+                                        FocusWin32Window(retryHwnd);
+                                        NativeWin.RECT dr2;
+                                        if (NativeWin.GetWindowRect(retryHwnd, out dr2))
+                                        {
+                                            int rx = dr2.Left + (isDisc ? 98 : 395);
+                                            int ry = dr2.Top + (isDisc ? 435 : 472);
+                                            FastClickAt(rx, ry);
+                                            Console.WriteLine("[EDGE] Retry click yellow Start button @(" + rx + "," + ry + ")");
+                                            ConfirmBreakpointTipsIfPresentUnsafe(900, aheadLogPath, logPos0);
+                                        }
+                                    }
+                                }
+                            }
                             started = true;
                             Console.WriteLine("[EDGE] Started " + menuName + " inside Edge Detection dialog");
                         }
@@ -3173,17 +3219,25 @@ namespace CncRemoteServer
         private static Dictionary<string, object> DoTransform(string op)
         {
             // Verified exact dropdown Y coordinates from log 22_Transform_20261218_204332.txt
+            // NOTE: In 2DCutAhead2.0, "Flip Vertical" (y=227) mirrors along X-axis (Vietnamese "Lật ngang"),
+            // while "Flip Horizontal" (y=205) mirrors along Y-axis (Vietnamese "Lật dọc")!
             Dictionary<string, int> yMap = new Dictionary<string, int>
             {
-                { "flip_h", 205 }, { "flip_v", 227 }, { "flip", 248 },
+                { "flip_h", 227 }, { "flip_v", 205 }, { "flip", 248 },
                 { "rot_ccw45", 282 }, { "rot_cw45", 310 }, { "rot_ccw90", 340 },
                 { "rot_cw90", 371 }, { "rot_180", 392 }, { "rot_custom", 415 }
             };
             Dictionary<string, string> labelMap = new Dictionary<string, string>
             {
-                { "flip_h", "Flip Horizontal" }, { "flip_v", "Flip Vertical" }, { "flip", "Flip" },
+                { "flip_h", "Flip Vertical" }, { "flip_v", "Flip Horizontal" }, { "flip", "Flip" },
                 { "rot_ccw45", "Rotate CCW45°" }, { "rot_cw45", "Rotate CW45°" }, { "rot_ccw90", "Rotate CCW90°" },
                 { "rot_cw90", "Rotate CW90°" }, { "rot_180", "Rotate 180°" }, { "rot_custom", "Rotate" }
+            };
+            Dictionary<string, string> viMap = new Dictionary<string, string>
+            {
+                { "flip_h", "Lật ngang (trục X)" }, { "flip_v", "Lật dọc (trục Y)" }, { "flip", "Lật chéo" },
+                { "rot_ccw45", "Xoay trái 45°" }, { "rot_cw45", "Xoay phải 45°" }, { "rot_ccw90", "Xoay trái 90°" },
+                { "rot_cw90", "Xoay phải 90°" }, { "rot_180", "Xoay 180°" }, { "rot_custom", "Xoay góc tùy chỉnh" }
             };
 
             if (!yMap.ContainsKey(op)) return Fail("Lệnh Transform không hợp lệ: " + op);
@@ -3201,8 +3255,9 @@ namespace CncRemoteServer
             if (menuItem != null) ClickElement(menuItem);
             else ClickAt(r.Left + 185, r.Top + yMap[op]);
 
-            Program.ReportVerifiedStep("scale", "ok", "Đã xoay/lật bản vẽ: " + labelMap[op]);
-            return Ok("Đã thực hiện: " + labelMap[op]);
+            string displayName = viMap.ContainsKey(op) ? viMap[op] : labelMap[op];
+            Program.ReportVerifiedStep("scale", "ok", "Đã xoay/lật bản vẽ: " + displayName);
+            return Ok("Đã thực hiện: " + displayName);
         }
 
         private static Dictionary<string, object> DoReturnOrigin(string mode)
@@ -3361,12 +3416,13 @@ namespace CncRemoteServer
             {
                 long logPos0 = GetFileLengthSafe(aheadLogPath);
                 Point stPt;
-                if (FindWin32ChildButtonContainsCenter(edgeHwnd, "Start edge", out stPt) ||
-                    FindWin32ChildButtonContainsCenter(edgeHwnd, "Start", out stPt))
+                string stLbl;
+                if (FindEdgeStartButtonCenter(edgeHwnd, false, out stPt, out stLbl))
                 {
                     FastClickAt(stPt.X, stPt.Y);
+                    Console.WriteLine("[EDGE] DoEdgeDetect(start) clicked '" + stLbl + "' @(" + stPt.X + "," + stPt.Y + ")");
                 }
-                else FastClickAt(dr.Left + 382, dr.Top + 485);
+                else FastClickAt(dr.Left + 395, dr.Top + 472);
 
                 bool confirmed = ConfirmBreakpointTipsIfPresentUnsafe(1400, aheadLogPath, logPos0);
                 return Ok("Đã bấm Bắt đầu tìm cạnh!" + (confirmed ? " (đã tự bấm Yes qua BreakPoint)" : ""));
@@ -3940,13 +3996,122 @@ namespace CncRemoteServer
         private static string CleanMnemonic(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
-            return s.Replace("&", "").Trim();
+            string cleaned = s.Replace("&", "").Trim();
+            // Collapse multiple spaces (e.g., "Start  edge detection" -> "Start edge detection")!
+            StringBuilder sb = new StringBuilder(cleaned.Length);
+            bool prevSpace = false;
+            for (int i = 0; i < cleaned.Length; i++)
+            {
+                char ch = cleaned[i];
+                if (char.IsWhiteSpace(ch))
+                {
+                    if (!prevSpace) { sb.Append(' '); prevSpace = true; }
+                }
+                else
+                {
+                    sb.Append(ch);
+                    prevSpace = false;
+                }
+            }
+            return sb.ToString();
+        }
+
+        // Returns false for Win32 RadioButton / CheckBox / GroupBox so button lookups NEVER click radio options!
+        private static bool IsPushButtonControl(IntPtr ch, string className)
+        {
+            if (className.IndexOf("BUTTON", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                int bs = GetWindowLong(ch, GWL_STYLE) & 0x0F;
+                return (bs == 0 || bs == 1 || bs == 0x0B); // BS_PUSHBUTTON, BS_DEFPUSHBUTTON, BS_OWNERDRAW
+            }
+            return false;
+        }
+
+        private static bool IsNonPushButtonClass(IntPtr ch, string className)
+        {
+            if (className.IndexOf("BUTTON", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                int bs = GetWindowLong(ch, GWL_STYLE) & 0x0F;
+                return !(bs == 0 || bs == 1 || bs == 0x0B);
+            }
+            if (className.IndexOf("STATIC", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                className.IndexOf("EDIT", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                className.IndexOf("COMBO", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static bool FindEdgeStartButtonCenter(IntPtr edgeHwnd, bool isDisc, out Point center, out string matchedText)
+        {
+            center = Point.Empty;
+            matchedText = "";
+            if (edgeHwnd == IntPtr.Zero) return false;
+
+            IntPtr foundHwnd = IntPtr.Zero;
+            Point foundPt = Point.Empty;
+            string foundTxt = "";
+            int bestPriority = 99;
+
+            EnumChildWindows(edgeHwnd, delegate(IntPtr ch, IntPtr lp)
+            {
+                if (!IsWindowVisible(ch) || !IsWindowEnabled(ch)) return true;
+                int len = GetWindowTextLength(ch);
+                if (len <= 0 || len > 120) return true;
+                StringBuilder sb = new StringBuilder(len + 1);
+                GetWindowText(ch, sb, sb.Capacity);
+                string txt = CleanMnemonic(sb.ToString());
+                if (string.IsNullOrEmpty(txt)) return true;
+
+                // Explicitly reject RadioButtons, CheckBoxes, GroupBoxes, Labels, and "start point" buttons!
+                StringBuilder cls = new StringBuilder(64);
+                GetClassName(ch, cls, 64);
+                string c = cls.ToString();
+                if (IsNonPushButtonClass(ch, c)) return true;
+                if (txt.IndexOf("point", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    txt.IndexOf("save", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    txt.IndexOf("locate", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+
+                int pri = 99;
+                if (txt.IndexOf("Start edge", StringComparison.OrdinalIgnoreCase) >= 0) pri = 1;
+                else if (txt.IndexOf("Start detect", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                         txt.IndexOf("Start cent", StringComparison.OrdinalIgnoreCase) >= 0) pri = 2;
+                else if (txt.StartsWith("Start", StringComparison.OrdinalIgnoreCase)) pri = 3;
+                else return true;
+
+                NativeWin.RECT rr;
+                if (!NativeWin.GetWindowRect(ch, out rr)) return true;
+                int w = rr.Right - rr.Left;
+                int h = rr.Bottom - rr.Top;
+                if (w < 40 || h < 20) return true;
+
+                if (pri < bestPriority)
+                {
+                    bestPriority = pri;
+                    foundHwnd = ch;
+                    foundPt = new Point(rr.Left + w / 2, rr.Top + h / 2);
+                    foundTxt = txt;
+                    if (pri == 1) return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            if (foundHwnd != IntPtr.Zero)
+            {
+                center = foundPt;
+                matchedText = foundTxt;
+                return true;
+            }
+            return false;
         }
 
         private static IntPtr FindWin32ChildButtonHwnd(IntPtr parentHwnd, string exactText, out Point center)
         {
             center = Point.Empty;
             if (parentHwnd == IntPtr.Zero || string.IsNullOrEmpty(exactText)) return IntPtr.Zero;
+            string needle = CleanMnemonic(exactText);
             IntPtr bestBtn = IntPtr.Zero;
             Point bestPt = Point.Empty;
             IntPtr fallbackCtrl = IntPtr.Zero;
@@ -3954,13 +4119,13 @@ namespace CncRemoteServer
 
             EnumChildWindows(parentHwnd, delegate(IntPtr ch, IntPtr lp)
             {
-                if (!IsWindowVisible(ch)) return true;
+                if (!IsWindowVisible(ch) || !IsWindowEnabled(ch)) return true;
                 int len = GetWindowTextLength(ch);
                 if (len <= 0 || len > 128) return true;
                 StringBuilder sb = new StringBuilder(len + 1);
                 GetWindowText(ch, sb, sb.Capacity);
                 string txt = CleanMnemonic(sb.ToString());
-                if (!txt.Equals(exactText, StringComparison.OrdinalIgnoreCase)) return true;
+                if (!txt.Equals(needle, StringComparison.OrdinalIgnoreCase)) return true;
 
                 NativeWin.RECT rr;
                 if (!NativeWin.GetWindowRect(ch, out rr)) return true;
@@ -3972,7 +4137,8 @@ namespace CncRemoteServer
                 StringBuilder cls = new StringBuilder(64);
                 GetClassName(ch, cls, 64);
                 string c = cls.ToString();
-                if (c.IndexOf("BUTTON", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (IsNonPushButtonClass(ch, c)) return true;
+                if (IsPushButtonControl(ch, c))
                 {
                     bestBtn = ch;
                     bestPt = pt;
@@ -4000,6 +4166,7 @@ namespace CncRemoteServer
         {
             center = Point.Empty;
             if (parentHwnd == IntPtr.Zero || string.IsNullOrEmpty(partText)) return IntPtr.Zero;
+            string needle = CleanMnemonic(partText);
             IntPtr bestBtn = IntPtr.Zero;
             Point bestPt = Point.Empty;
             IntPtr fallbackCtrl = IntPtr.Zero;
@@ -4007,13 +4174,13 @@ namespace CncRemoteServer
 
             EnumChildWindows(parentHwnd, delegate(IntPtr ch, IntPtr lp)
             {
-                if (!IsWindowVisible(ch)) return true;
+                if (!IsWindowVisible(ch) || !IsWindowEnabled(ch)) return true;
                 int len = GetWindowTextLength(ch);
                 if (len <= 0 || len > 160) return true;
                 StringBuilder sb = new StringBuilder(len + 1);
                 GetWindowText(ch, sb, sb.Capacity);
                 string txt = CleanMnemonic(sb.ToString());
-                if (txt.IndexOf(partText, StringComparison.OrdinalIgnoreCase) < 0) return true;
+                if (txt.IndexOf(needle, StringComparison.OrdinalIgnoreCase) < 0) return true;
 
                 NativeWin.RECT rr;
                 if (!NativeWin.GetWindowRect(ch, out rr)) return true;
@@ -4025,7 +4192,8 @@ namespace CncRemoteServer
                 StringBuilder cls = new StringBuilder(64);
                 GetClassName(ch, cls, 64);
                 string c = cls.ToString();
-                if (c.IndexOf("BUTTON", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (IsNonPushButtonClass(ch, c)) return true;
+                if (IsPushButtonControl(ch, c))
                 {
                     bestBtn = ch;
                     bestPt = pt;

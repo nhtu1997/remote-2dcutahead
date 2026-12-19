@@ -1,7 +1,7 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "1.8.0";
+  const APP_VERSION = "1.8.1";
   const DEFAULT_PIN = "130397";
   const isAndroid = typeof window.AndroidBridge !== "undefined";
 
