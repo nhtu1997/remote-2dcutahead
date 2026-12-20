@@ -175,7 +175,7 @@ namespace CncRemoteServer
 
     class Program
     {
-        public const string SERVER_VERSION = "1.10.0";
+        public const string SERVER_VERSION = "1.10.1";
 
         // Real-time AheadLog watcher flag: distinguishes true Pause vs Stopped/Editable BreakPoint (both report Modbus state=5!)
         static volatile bool _isStoppedEditable = true;
@@ -231,7 +231,31 @@ namespace CncRemoteServer
                     _lastVerifiedUtc = DateTime.UtcNow;
                 }
             }
-            Console.WriteLine("[STEP-VERIFY][" + key + "][" + status.ToUpper() + "] " + detail);
+            LogServer("STEP-VERIFY", "[" + key + "][" + status.ToUpper() + "] " + detail);
+        }
+
+        static void ResetDrawingStepsForNewFile(string newFile)
+        {
+            string[] drawingKeys = new string[] { "drawing", "sort", "zeroref", "scale", "edge", "cut" };
+            lock (StepsLock)
+            {
+                for (int i = 0; i < VerifiedSteps.Count; i++)
+                {
+                    if (Array.IndexOf(drawingKeys, VerifiedSteps[i].key) >= 0)
+                    {
+                        VerifiedSteps[i].status = "idle";
+                        VerifiedSteps[i].detail = (VerifiedSteps[i].key == "drawing" && !string.IsNullOrEmpty(newFile))
+                            ? ("Đã chuyển sang file: " + newFile)
+                            : "Chưa thực hiện";
+                        VerifiedSteps[i].time = (VerifiedSteps[i].key == "drawing" && !string.IsNullOrEmpty(newFile))
+                            ? DateTime.Now.ToString("HH:mm:ss")
+                            : "";
+                    }
+                }
+                _lastVerifiedBanner = "";
+                _lastVerifiedLevel = "info";
+            }
+            LogServer("FILE-CHANGE", "Detected new drawing on 2DCutAhead: " + newFile + " -> reset drawing-dependent checklist steps");
         }
 
         public static void ResetVerifiedSteps()
@@ -275,7 +299,7 @@ namespace CncRemoteServer
             lock (StepsLock)
             {
                 string msg = _lastVerifiedBanner;
-                if (!string.IsNullOrEmpty(msg) && (DateTime.UtcNow - _lastVerifiedUtc).TotalSeconds > 20) msg = "";
+                if (!string.IsNullOrEmpty(msg) && (DateTime.UtcNow - _lastVerifiedUtc).TotalSeconds > 12) msg = "";
                 return new Dictionary<string, object>
                 {
                     { "message", msg },
@@ -304,12 +328,59 @@ namespace CncRemoteServer
         // Alarm dictionary
         static readonly Dictionary<int, AlarmEntry> AlarmDict = new Dictionary<int, AlarmEntry>();
 
+        static readonly object LogFileLock = new object();
+        static string _logsDir = "";
+        static string _lastLogPruneDay = "";
+
+        public static void LogServer(string tag, string message)
+        {
+            string line = "[" + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + "][" + tag + "] " + message;
+            Console.WriteLine(line);
+            try
+            {
+                if (string.IsNullOrEmpty(_logsDir))
+                {
+                    string b = !string.IsNullOrEmpty(BaseDir) ? BaseDir : AppDomain.CurrentDomain.BaseDirectory;
+                    _logsDir = Path.Combine(b, "logs");
+                }
+                lock (LogFileLock)
+                {
+                    if (!Directory.Exists(_logsDir)) Directory.CreateDirectory(_logsDir);
+                    string day = DateTime.Now.ToString("yyyyMMdd");
+                    string file = Path.Combine(_logsDir, "server_" + day + ".log");
+                    File.AppendAllText(file, line + Environment.NewLine, Encoding.UTF8);
+
+                    if (_lastLogPruneDay != day)
+                    {
+                        _lastLogPruneDay = day;
+                        DateTime cutoff = DateTime.Now.Date.AddDays(-14);
+                        foreach (string old in Directory.GetFiles(_logsDir, "server_*.log"))
+                        {
+                            try
+                            {
+                                if (File.GetLastWriteTime(old) < cutoff) File.Delete(old);
+                            }
+                            catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
         // Alerts ring buffer
         static readonly List<AlertItem> Alerts = new List<AlertItem>();
         static readonly object AlertLock = new object();
         static long _nextAlertId = 1;
         static readonly HashSet<int> _prevActiveAlarms = new HashSet<int>();
+        static readonly Dictionary<int, DateTime> _lastAlarmAlertUtc = new Dictionary<int, DateTime>();
+        static readonly Dictionary<int, int> _lastAlarmRepeatCount = new Dictionary<int, int>();
+        static readonly Dictionary<int, AlertItem> _lastAlarmItem = new Dictionary<int, AlertItem>();
+        static DateTime _lastPausedAlertUtc = DateTime.MinValue;
+        static DateTime _lastClearedAlertUtc = DateTime.MinValue;
+        static string _lastObservedFile = "";
         static int _prevState = -1;
+        static int _prevMode = -1;
         static int _prevFinishCount = -1;
         static bool _prevModbusOnline = true;
         static int _modbusFailStreak = 0;
@@ -368,6 +439,8 @@ namespace CncRemoteServer
             Console.WriteLine("  WirelessApp: " + Config.wirelessUrl + " (DogID=" + Config.dogId + ")");
             Console.WriteLine("============================================================");
 
+            LogServer("BOOT", "2DCutAhead2.0 Remote Bridge Server v" + SERVER_VERSION + " started (Admin=" + IsRunningAsAdmin() + ")");
+
             // Start background workers
             Thread tModbus = new Thread(ModbusPollLoop) { IsBackground = true };
             tModbus.Start();
@@ -404,7 +477,7 @@ namespace CncRemoteServer
                             Console.WriteLine("[BOOT] 2DCutAhead2.0 is already running.");
                         }
                     }
-                    catch (Exception ex) { Console.WriteLine("[BOOT] Auto-launch error: " + ex.Message); }
+                    catch (Exception ex) { LogServer("BOOT", "Auto-launch error: " + ex.Message); }
                 }));
                 tAutoLaunch.IsBackground = true;
                 tAutoLaunch.Start();
@@ -450,7 +523,7 @@ namespace CncRemoteServer
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine("[HTTP] " + ex.Message);
+                    LogServer("HTTP", "Listener error: " + ex.Message);
                 }
             }
         }
@@ -736,7 +809,8 @@ namespace CncRemoteServer
                                 byte hi = (byte)(u >> 8);
                                 if (hi != 0) bytes.Add(hi);
                             }
-                            cachedFile = bytes.Count > 0 ? Encoding.UTF8.GetString(bytes.ToArray()).Trim('\0', ' ') : "";
+                            string rawFile = bytes.Count > 0 ? Encoding.UTF8.GetString(bytes.ToArray()).Trim('\0', ' ') : "";
+                            cachedFile = SanitizeCurrentFileName(rawFile);
                         }
                     }
 
@@ -815,6 +889,60 @@ namespace CncRemoteServer
             }
         }
 
+        static readonly Regex ValidExtRx = new Regex(@"^(.*?\.(?:txt|dxf|nsp|nc|g|ngc|tap|cut))", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+        static string _recentXmlCache = "";
+        static DateTime _recentXmlLastReadUtc = DateTime.MinValue;
+
+        static string SanitizeCurrentFileName(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            // Strip any trailing garbage bytes / non-printable chars left over in Modbus registers 800..847
+            string s = raw.Trim();
+            int nulIdx = s.IndexOf('\0');
+            if (nulIdx >= 0) s = s.Substring(0, nulIdx);
+            s = Regex.Replace(s, @"[\x00-\x1F\x7F]+", "").Trim();
+            if (string.IsNullOrEmpty(s)) return "";
+
+            // Fix Modbus buffer overlap bugs (e.g., "1583.TXT.TXT", "1582.TXTXT")
+            Match m = ValidExtRx.Match(s);
+            if (m.Success)
+            {
+                s = m.Groups[1].Value.Trim();
+            }
+
+            // Cross-check against 2DCutAhead2.0 RecentOpenedFilePath.xml (cached 3s) for exact filename
+            try
+            {
+                string xmlPath = @"C:\RaytoolSoftware\2DCutAhead2.0\MachineConfigParamters\RecentOpenedFilePath.xml";
+                if (File.Exists(xmlPath) && (DateTime.UtcNow - _recentXmlLastReadUtc).TotalSeconds > 3)
+                {
+                    _recentXmlLastReadUtc = DateTime.UtcNow;
+                    _recentXmlCache = File.ReadAllText(xmlPath, Encoding.UTF8);
+                }
+                if (!string.IsNullOrEmpty(_recentXmlCache))
+                {
+                    string stem = Path.GetFileNameWithoutExtension(s);
+                    MatchCollection mc = Regex.Matches(_recentXmlCache, @"<string>([^<]+)</string>");
+                    foreach (Match rm in mc)
+                    {
+                        string bn = Path.GetFileName(rm.Groups[1].Value.Trim());
+                        if (string.Equals(bn, s, StringComparison.OrdinalIgnoreCase)) return bn;
+                    }
+                    if (!string.IsNullOrEmpty(stem))
+                    {
+                        foreach (Match rm in mc)
+                        {
+                            string bn = Path.GetFileName(rm.Groups[1].Value.Trim());
+                            if (string.Equals(Path.GetFileNameWithoutExtension(bn), stem, StringComparison.OrdinalIgnoreCase))
+                                return bn;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return s;
+        }
+
         static void EvaluateAlerts(TelemetrySnapshot snap)
         {
             if (!_prevModbusOnline)
@@ -823,8 +951,19 @@ namespace CncRemoteServer
                 AddAlert("info", "ONLINE", "Đã kết nối lại 2DCutAhead2.0", "Hệ thống CNC đã trực tuyến trở lại.");
             }
 
-            // 1. Check new Alarms
+            // Track active drawing change on PC -> reset drawing-dependent verified steps so checklist stays truthful
+            if (!string.IsNullOrEmpty(snap.currentFile))
+            {
+                if (!string.IsNullOrEmpty(_lastObservedFile) && !string.Equals(_lastObservedFile, snap.currentFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    ResetDrawingStepsForNewFile(snap.currentFile);
+                }
+                _lastObservedFile = snap.currentFile;
+            }
+
+            // 1. Check new Alarms (coalesce repeated identical alarm IDs within 15s, e.g. #6 touch-plate flapping)
             HashSet<int> currentAlarmIds = new HashSet<int>();
+            DateTime nowUtc = DateTime.UtcNow;
             foreach (AlarmEntry a in snap.alarms)
             {
                 currentAlarmIds.Add(a.id);
@@ -832,26 +971,70 @@ namespace CncRemoteServer
                 {
                     string desc = a.vi;
                     if (!string.IsNullOrEmpty(a.en) && a.en != a.vi) desc += " (" + a.en + ")";
-                    AddAlert("error", "ALARM", "BÁO ĐỘNG MÁY CNC [#" + a.id + "]", desc + "\nFile: " + snap.currentFile + " | X=" + snap.x + ", Y=" + snap.y);
+                    string fullMsg = desc + "\nFile: " + snap.currentFile + " | X=" + snap.x + ", Y=" + snap.y;
+
+                    DateTime prevUtc;
+                    AlertItem prevItem;
+                    if (_lastAlarmAlertUtc.TryGetValue(a.id, out prevUtc) &&
+                        _lastAlarmItem.TryGetValue(a.id, out prevItem) &&
+                        (nowUtc - prevUtc).TotalSeconds < 15.0)
+                    {
+                        int cnt = 2;
+                        int oldCnt;
+                        if (_lastAlarmRepeatCount.TryGetValue(a.id, out oldCnt)) cnt = oldCnt + 1;
+                        _lastAlarmRepeatCount[a.id] = cnt;
+                        _lastAlarmAlertUtc[a.id] = nowUtc;
+                        lock (AlertLock)
+                        {
+                            prevItem.time = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
+                            prevItem.title = "BÁO ĐỘNG MÁY CNC [#" + a.id + "] (×" + cnt + ")";
+                            prevItem.message = fullMsg;
+                        }
+                        LogServer("ALARM-REPEAT", "#" + a.id + " x" + cnt + " | " + desc + " | File=" + snap.currentFile + " X=" + snap.x + " Y=" + snap.y);
+                    }
+                    else
+                    {
+                        AlertItem created = AddAlert("error", "ALARM", "BÁO ĐỘNG MÁY CNC [#" + a.id + "]", fullMsg);
+                        _lastAlarmAlertUtc[a.id] = nowUtc;
+                        _lastAlarmRepeatCount[a.id] = 1;
+                        _lastAlarmItem[a.id] = created;
+                    }
                 }
             }
             if (_prevActiveAlarms.Count > 0 && currentAlarmIds.Count == 0)
             {
-                AddAlert("success", "ALARM_CLEARED", "Đã xóa hết cảnh báo", "Máy CNC không còn lỗi.");
+                if ((nowUtc - _lastClearedAlertUtc).TotalSeconds >= 15.0)
+                {
+                    _lastClearedAlertUtc = nowUtc;
+                    AddAlert("success", "ALARM_CLEARED", "Đã xóa hết cảnh báo", "Máy CNC không còn lỗi.");
+                }
+                else
+                {
+                    LogServer("ALARM-CLEARED", "Suppressed rapid duplicate ALARM_CLEARED (<15s)");
+                }
             }
             _prevActiveAlarms.Clear();
             foreach (int id in currentAlarmIds) _prevActiveAlarms.Add(id);
 
-            // 2. Check Running -> Pause (skip if Stop already switched machine to Editable/Stopped mode!)
-            if (_prevState == 2 && snap.state == 5 && !snap.isStoppedBreakPoint)
+            // 2. Check Running (Auto cutting) -> Pause (debounce 5s and ignore Forward/Back/BreakPoint!)
+            if (_prevState == 2 && _prevMode == 2 && snap.state == 5 && !snap.isStoppedBreakPoint && snap.mode != 8 && snap.mode != 9)
             {
-                AddAlert("warn", "PAUSED", "Máy CNC đã TẠM DỪNG (Pause)", "File: " + snap.currentFile + " | Tiến độ: " + snap.progress + "% | Thời gian: " + Math.Round(snap.procTime, 1) + "s");
+                if ((nowUtc - _lastPausedAlertUtc).TotalSeconds >= 5.0)
+                {
+                    _lastPausedAlertUtc = nowUtc;
+                    AddAlert("warn", "PAUSED", "Máy CNC đã TẠM DỪNG (Pause)", "File: " + snap.currentFile + " | Tiến độ: " + snap.progress + "% | Thời gian: " + Math.Round(snap.procTime, 1) + "s");
+                }
+                else
+                {
+                    LogServer("PAUSE-SKIP", "Debounced rapid PAUSED (<5s) File=" + snap.currentFile + " Progress=" + snap.progress + "%");
+                }
             }
             else if (_prevState == 2 && snap.state == 3)
             {
                 AddAlert("error", "EMERGENCY", "DỪNG KHẨN CẤP (Emergency Stop)", "Nút dừng khẩn cấp đã được kích hoạt!");
             }
             _prevState = snap.state;
+            _prevMode = snap.mode;
 
             // 3. Check Job Finished (FinishCount incremented)
             if (_prevFinishCount >= 0 && snap.finishCount > _prevFinishCount)
@@ -861,7 +1044,7 @@ namespace CncRemoteServer
             _prevFinishCount = snap.finishCount;
         }
 
-        static void AddAlert(string level, string type, string title, string message)
+        static AlertItem AddAlert(string level, string type, string title, string message)
         {
             AlertItem item;
             lock (AlertLock)
@@ -878,7 +1061,7 @@ namespace CncRemoteServer
                 Alerts.Add(item);
                 if (Alerts.Count > 200) Alerts.RemoveAt(0);
             }
-            Console.WriteLine("[ALERT][" + level.ToUpper() + "] " + title + " - " + message.Replace("\n", " | "));
+            LogServer("ALERT-" + level.ToUpper(), title + " - " + message.Replace("\n", " | "));
 
             if (Config.telegramEnabled && !string.IsNullOrWhiteSpace(Config.telegramBotToken) && !string.IsNullOrWhiteSpace(Config.telegramChatId))
             {
@@ -886,6 +1069,7 @@ namespace CncRemoteServer
                 string text = icon + " *" + title + "*\n" + message + "\n🕒 " + item.time;
                 ThreadPool.QueueUserWorkItem(delegate { SendTelegramMessage(Config.telegramBotToken, Config.telegramChatId, text); });
             }
+            return item;
         }
 
         static string SendTelegramMessage(string token, string chatId, string text)
@@ -981,7 +1165,7 @@ namespace CncRemoteServer
             }
             if (anyChanged)
             {
-                Console.WriteLine("[SAFETY] Released all keys (" + reason + ")");
+                LogServer("SAFETY", "Released all keys (" + reason + ")");
                 SendCurrentKeysToWireless();
             }
         }
@@ -1002,13 +1186,13 @@ namespace CncRemoteServer
                     if (anyHoldActive && (DateTime.UtcNow - _lastHoldPingUtc).TotalMilliseconds > 750)
                     {
                         foreach (int idx in HoldKeyIndices) KeyState[idx] = false;
-                        Console.WriteLine("[WATCHDOG] Hold keepalive timeout (>750ms) -> auto released Jog keys!");
+                        LogServer("WATCHDOG", "Hold keepalive timeout (>750ms) -> auto released Jog keys!");
                         SendCurrentKeysToWireless();
                     }
                     if (KeyState[19] && (DateTime.UtcNow - _lastFnPressUtc).TotalMilliseconds > 15000)
                     {
                         KeyState[19] = false;
-                        Console.WriteLine("[WATCHDOG] Fn hold timeout (>15s) -> auto released Fn!");
+                        LogServer("WATCHDOG", "Fn hold timeout (>15s) -> auto released Fn!");
                         SendCurrentKeysToWireless();
                     }
                 }
@@ -2475,6 +2659,7 @@ namespace CncRemoteServer
             }
             catch (Exception ex)
             {
+                LogServer("HTTP-500", req.HttpMethod + " " + req.Url.AbsolutePath + " -> " + ex.Message);
                 try
                 {
                     res.StatusCode = 500;

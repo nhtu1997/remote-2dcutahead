@@ -382,7 +382,8 @@ html, body {
 }
 .btn-ro-main small { color: #e0f2fe !important; font-weight: 500; }
 .quick-ro-wide {
-  margin-top: clamp(6px, 0.85dvh, 9px);
+  margin-top: 0;
+  margin-bottom: clamp(6px, 0.85dvh, 9px);
   padding: clamp(7px, 1.0dvh, 12px) 10px;
   font-size: clamp(12.5px, 3.1vw, 15.5px);
   display: flex;
@@ -892,24 +893,27 @@ input:focus { outline: none; border-color: var(--primary); }
 
 /* REAL VERIFIED STAGE BANNER & 9-STEP CHECKLIST (v1.8.0+ / FLOATING ZERO-SHIFT v1.9.0) */
 .verified-banner {
-  padding: 7px 10px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 6px 8px 6px 10px;
   border-radius: 10px;
   font-size: clamp(11.5px, 2.9vw, 13.5px);
   display: flex;
   align-items: center;
+  flex-wrap: nowrap;
   gap: 7px;
   cursor: pointer;
   border: 1px solid rgba(34, 197, 94, 0.75);
-  background: rgba(20, 83, 45, 0.95);
+  background: rgba(20, 83, 45, 0.96);
   color: #dcfce7;
 }
 .verified-banner.fail {
   border-color: rgba(239, 68, 68, 0.8);
-  background: rgba(127, 29, 29, 0.95);
+  background: rgba(127, 29, 29, 0.96);
   color: #fee2e2;
 }
 .verified-banner-msg {
-  flex: 1;
+  flex: 1 1 auto;
   min-width: 0;
   white-space: nowrap;
   overflow: hidden;
@@ -923,19 +927,29 @@ input:focus { outline: none; border-color: var(--primary); }
   flex-shrink: 0;
 }
 .btn-banner-close {
-  background: rgba(255, 255, 255, 0.14);
-  color: inherit;
-  border: none;
-  border-radius: 6px;
-  width: 24px;
-  height: 24px;
-  font-size: 12px;
-  font-weight: 700;
+  background: rgba(0, 0, 0, 0.34);
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.42);
+  border-radius: 8px;
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  min-height: 34px;
+  font-size: 16px;
+  line-height: 1;
+  font-weight: 800;
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: center;
   cursor: pointer;
+  touch-action: manipulation;
+  position: relative;
+  z-index: 2;
+}
+.btn-banner-close:active {
+  background: rgba(255, 255, 255, 0.25);
+  transform: scale(0.94);
 }
 .vsteps-list {
   display: flex;

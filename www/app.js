@@ -1,8 +1,8 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "1.10.0";
-  const MIN_SERVER_VERSION = "1.10.0";
+  const APP_VERSION = "1.10.1";
+  const MIN_SERVER_VERSION = "1.10.1";
   const DEFAULT_PIN = "130397";
   const isAndroid = typeof window.AndroidBridge !== "undefined";
 
@@ -421,7 +421,18 @@
 
   let _lastVerifiedStepsSig = "";
   let _lastSeenVerifiedKey = "";
-  let _dismissedVerifiedSig = "";
+  let _dismissedVerifiedSig = localStorage.getItem("cnc_dismissed_verified") || "";
+  let _verifiedHideTimer = null;
+
+  function dismissVerifiedBanner(sigToDismiss) {
+    const sig = sigToDismiss || _lastSeenVerifiedKey;
+    if (sig) {
+      _dismissedVerifiedSig = sig;
+      try { localStorage.setItem("cnc_dismissed_verified", sig); } catch (_) {}
+    }
+    clearTimeout(_verifiedHideTimer);
+    if ($("verifiedBanner")) $("verifiedBanner").classList.add("hidden");
+  }
 
   function renderVerifiedBanner(lv) {
     const banner = $("verifiedBanner");
@@ -429,6 +440,7 @@
     const msg = (lv && lv.message) ? String(lv.message).trim() : "";
     const level = (lv && lv.level) ? String(lv.level) : "ok";
     if (!msg) {
+      clearTimeout(_verifiedHideTimer);
       banner.classList.add("hidden");
       return;
     }
@@ -447,6 +459,9 @@
       _lastSeenVerifiedKey = sig;
       if (isFail) haptic(90);
       else haptic(25);
+      // Auto-hide after 6s (or 9s for fail) so banner never stays stuck over Quick Actions!
+      clearTimeout(_verifiedHideTimer);
+      _verifiedHideTimer = setTimeout(() => dismissVerifiedBanner(sig), isFail ? 9000 : 6000);
     }
   }
 
@@ -2073,12 +2088,19 @@
     $("btnUseLan").onclick = () => switchServer($("cfgLanUrl").value.trim());
     $("btnUseTailscale").onclick = () => switchServer($("cfgTailscaleUrl").value.trim());
     if ($("btnResetSteps")) $("btnResetSteps").onclick = resetVerifiedSteps;
-    if ($("btnDismissVerified")) $("btnDismissVerified").onclick = (e) => {
-      e.stopPropagation();
-      _dismissedVerifiedSig = _lastSeenVerifiedKey;
-      if ($("verifiedBanner")) $("verifiedBanner").classList.add("hidden");
-    };
-    if ($("verifiedBanner")) $("verifiedBanner").onclick = () => {
+    if ($("btnDismissVerified")) {
+      const handleDismiss = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        haptic(15);
+        dismissVerifiedBanner(_lastSeenVerifiedKey);
+      };
+      $("btnDismissVerified").addEventListener("pointerdown", handleDismiss);
+      $("btnDismissVerified").addEventListener("click", handleDismiss);
+    }
+    if ($("verifiedBanner")) $("verifiedBanner").onclick = (e) => {
+      if (e.target && e.target.closest && e.target.closest("#btnDismissVerified")) return;
+      dismissVerifiedBanner(_lastSeenVerifiedKey);
       const navAlerts = document.querySelector('.nav-btn[data-tab="alerts"]');
       if (navAlerts) navAlerts.click();
     };

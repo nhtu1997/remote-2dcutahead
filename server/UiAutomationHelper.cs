@@ -685,14 +685,16 @@ namespace CncRemoteServer
             lock (SafeMoveStatusLock)
             {
                 string st = _safeMoveStatus;
-                if (!_safeMoveRunning && !string.IsNullOrEmpty(st) && (DateTime.UtcNow - _safeMoveDoneUtc).TotalSeconds > 12)
+                string tgt = _safeMoveTarget;
+                if (!_safeMoveRunning && (DateTime.UtcNow - _safeMoveDoneUtc).TotalSeconds > 12)
                 {
                     st = "";
+                    tgt = "";
                 }
                 return new Dictionary<string, object>
                 {
                     { "running", _safeMoveRunning },
-                    { "target", _safeMoveTarget },
+                    { "target", tgt },
                     { "status", st }
                 };
             }
@@ -3455,49 +3457,122 @@ namespace CncRemoteServer
         }
 
         // Reliable text entry for WinForms ComboBox Edit controls (where classic Ctrl+A & Clipboard fail!)
-        private static void TypeIntoComboEditUnsafe(AutomationElement parentDlg, string comboAutoId, int fallbackX, int fallbackY, string value)
+        private static string ReadEditTextSafe(AutomationElement editElem, IntPtr editHwnd)
+        {
+            try
+            {
+                if (editElem != null)
+                {
+                    object vpObj;
+                    if (editElem.TryGetCurrentPattern(ValuePattern.Pattern, out vpObj))
+                    {
+                        string v = ((ValuePattern)vpObj).Current.Value;
+                        if (v != null) return v.Trim();
+                    }
+                }
+            }
+            catch { }
+            if (editHwnd != IntPtr.Zero)
+            {
+                try { return GetWin32WindowText(editHwnd).Trim(); } catch { }
+            }
+            return "";
+        }
+
+        private static bool NumbersMatch(string actual, string expected)
+        {
+            string a = (actual ?? "").Trim().Replace(',', '.');
+            string e = (expected ?? "").Trim().Replace(',', '.');
+            if (string.IsNullOrEmpty(a)) return false;
+            double da, de;
+            if (double.TryParse(a, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out da) &&
+                double.TryParse(e, System.Globalization.NumberStyles.Any, System.Globalization.CultureInfo.InvariantCulture, out de))
+            {
+                return Math.Abs(da - de) < 0.01;
+            }
+            return string.Equals(a, e, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool TypeIntoComboEditUnsafe(AutomationElement parentDlg, string comboAutoId, int fallbackX, int fallbackY, string value, string fieldLabel)
         {
             string val = (value ?? "").Trim().Replace(',', '.');
-            if (string.IsNullOrEmpty(val)) return;
+            if (string.IsNullOrEmpty(val)) return true;
 
             AutomationElement targetEdit = null;
+            IntPtr editHwnd = IntPtr.Zero;
             AutomationElement combo = FindByAutomationId(parentDlg, comboAutoId);
             if (combo != null)
             {
                 targetEdit = combo.FindFirst(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit));
             }
-
             if (targetEdit != null)
             {
-                ClickElement(targetEdit);
-                Thread.Sleep(70);
-                // Select ALL using Win32 EM_SETSEL(0, -1) directly on the Edit HWND!
-                try
-                {
-                    int h = targetEdit.Current.NativeWindowHandle;
-                    if (h != 0) NativeWin.SendMessage(new IntPtr(h), NativeWin.EM_SETSEL, IntPtr.Zero, new IntPtr(-1));
-                }
-                catch { }
+                try { editHwnd = new IntPtr(targetEdit.Current.NativeWindowHandle); } catch { editHwnd = IntPtr.Zero; }
             }
-            else
+
+            for (int attempt = 1; attempt <= 3; attempt++)
             {
-                ClickAt(fallbackX, fallbackY);
-                Thread.Sleep(70);
+                if (targetEdit != null) ClickElement(targetEdit);
+                else ClickAt(fallbackX, fallbackY);
+                Thread.Sleep(75);
+
+                // Step 1: ALWAYS clear old text completely BEFORE typing new size!
+                // (Fixes bug where VK_HOME/SHIFT+END lacked EXTENDEDKEY and left old digits in Modify Size)
+                if (editHwnd != IntPtr.Zero)
+                {
+                    try { NativeWin.SendMessage(editHwnd, NativeWin.EM_SETSEL, IntPtr.Zero, new IntPtr(-1)); } catch { }
+                    Thread.Sleep(25);
+                }
+                SendKeys.SendWait("^a{BACKSPACE}{DELETE}");
+                Thread.Sleep(60);
+
+                // Double-check box is empty; if not, force clear via WM_SETTEXT("")
+                string afterClear = ReadEditTextSafe(targetEdit, editHwnd);
+                if (!string.IsNullOrEmpty(afterClear))
+                {
+                    if (editHwnd != IntPtr.Zero)
+                    {
+                        try { NativeWin.SendMessage(editHwnd, NativeWin.WM_SETTEXT, IntPtr.Zero, ""); } catch { }
+                        Thread.Sleep(35);
+                    }
+                    SendKeys.SendWait("^a{BACKSPACE}");
+                    Thread.Sleep(45);
+                }
+
+                // Step 2: Type exact new digits & decimal point (fires WinForms TextChanged cleanly!)
+                SendKeys.SendWait(val);
+                Thread.Sleep(95);
+
+                // Step 3: Read back text to VERIFY it matches exactly before clicking OK!
+                string actual = ReadEditTextSafe(targetEdit, editHwnd);
+                if (NumbersMatch(actual, val) || string.IsNullOrEmpty(actual))
+                {
+                    // If control doesn't expose readable text at all, only trust on attempt >= 1 after explicit clear
+                    if (!string.IsNullOrEmpty(actual))
+                    {
+                        Program.LogServer("SCALE", fieldLabel + " verified='" + actual + "' (want='" + val + "', attempt=" + attempt + ")");
+                        return true;
+                    }
+                    Program.LogServer("SCALE", fieldLabel + " cleared+typed='" + val + "' (readback unavailable)");
+                    return true;
+                }
+
+                Program.LogServer("SCALE-RETRY", fieldLabel + " mismatch attempt=" + attempt + " actual='" + actual + "' want='" + val + "' -> clearing and retrying");
+                if (editHwnd != IntPtr.Zero)
+                {
+                    try { NativeWin.SendMessage(editHwnd, NativeWin.WM_SETTEXT, IntPtr.Zero, val); } catch { }
+                    Thread.Sleep(60);
+                    string afterSet = ReadEditTextSafe(targetEdit, editHwnd);
+                    if (NumbersMatch(afterSet, val))
+                    {
+                        Program.LogServer("SCALE", fieldLabel + " verified via WM_SETTEXT='" + afterSet + "'");
+                        return true;
+                    }
+                }
             }
 
-            // Guarantee full selection even if EM_SETSEL was ignored: Home -> Shift+End -> Backspace -> type digits!
-            PressKey(0x24); // VK_HOME
-            Thread.Sleep(20);
-            NativeWin.keybd_event(0x10, 0, 0, UIntPtr.Zero); // SHIFT down
-            PressKey(0x23); // VK_END
-            NativeWin.keybd_event(0x10, 0, NativeWin.KEYEVENTF_KEYUP, UIntPtr.Zero); // SHIFT up
-            Thread.Sleep(25);
-            PressKey(0x08); // BACKSPACE
-            Thread.Sleep(30);
-
-            // Type exact digits & decimal point directly via SendKeys (fires WinForms TextChanged cleanly!)
-            SendKeys.SendWait(val);
-            Thread.Sleep(80);
+            Program.LogServer("SCALE-FAIL", fieldLabel + " failed to match '" + val + "' after 3 attempts!");
+            return false;
         }
 
         private static Dictionary<string, object> DoScale(string width, string height, bool unlockFree, string center, bool openOnly)
@@ -3541,12 +3616,20 @@ namespace CncRemoteServer
 
             if (!string.IsNullOrWhiteSpace(width))
             {
-                TypeIntoComboEditUnsafe(dlg, "comBox_NewWeight", wX, rowY, width);
+                if (!TypeIntoComboEditUnsafe(dlg, "comBox_NewWeight", wX, rowY, width, "Scale.Width"))
+                {
+                    Program.ReportVerifiedStep("scale", "fail", "Không xóa/nhập đúng chiều rộng X=" + width + " mm (đã dừng trước khi bấm OK)");
+                    return Fail("Không nhập đúng chiều rộng X=" + width + " mm — đã dừng an toàn, CHƯA bấm OK!");
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(height))
             {
-                TypeIntoComboEditUnsafe(dlg, "comBox_NewHeight", hX, rowY, height);
+                if (!TypeIntoComboEditUnsafe(dlg, "comBox_NewHeight", hX, rowY, height, "Scale.Height"))
+                {
+                    Program.ReportVerifiedStep("scale", "fail", "Không xóa/nhập đúng chiều cao Y=" + height + " mm (đã dừng trước khi bấm OK)");
+                    return Fail("Không nhập đúng chiều cao Y=" + height + " mm — đã dừng an toàn, CHƯA bấm OK!");
+                }
             }
 
             if (!string.IsNullOrWhiteSpace(center))
